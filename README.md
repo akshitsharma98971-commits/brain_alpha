@@ -1,4 +1,4 @@
-# BRAIN Alpha Lab
+# BRAIN Alpha Lab(by Akshit Sharma NST BLR)
 
 Local research tooling for **WorldQuant BRAIN**. Every candidate remains manual-only: this project contains **no submission feature** and never sends credentials, cookies, session objects, or raw market data to an LLM.
 
