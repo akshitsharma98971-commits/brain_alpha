@@ -1,0 +1,184 @@
+from brainlab.catalog import (
+    CatalogSnapshot,
+    CatalogStore,
+    _fetch_collection,
+    fetch_catalog,
+    load_coverage_threshold,
+)
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def json(self):
+        return self.payload
+
+
+class FakeCatalogClient:
+    def __init__(self):
+        self.calls = []
+
+    def request(self, method, path, **kwargs):
+        self.calls.append((method, path, kwargs))
+        if path == "/data-sets":
+            return FakeResponse({"count": 1, "results": [{"id": "ds1", "name": "Demo"}]})
+        if path == "/data-fields":
+            return FakeResponse(
+                {
+                    "count": 2,
+                    "results": [
+                        {
+                            "id": "field_low",
+                            "coverage": 0.69,
+                            "usage_count": 1,
+                            "description": "Low coverage field",
+                        },
+                        {
+                            "id": "field_ok",
+                            "coverage": 82,
+                            "usageCount": 9,
+                            "description": "Well covered field",
+                        },
+                    ],
+                }
+            )
+        if path == "/operators":
+            return FakeResponse(
+                {"results": [{"name": "rank", "description": "Cross-sectional rank"}]}
+            )
+        raise AssertionError(f"Unexpected catalog path: {path}")
+
+
+def test_fetch_catalog_uses_filters_and_dataset_id():
+    client = FakeCatalogClient()
+
+    snapshot = fetch_catalog(client)
+
+    assert [row["id"] for row in snapshot.datasets] == ["ds1"]
+    assert len(snapshot.fields) == 2
+    assert snapshot.fields[0]["dataset_id"] == "ds1"
+    dataset_query = client.calls[0][2]["params"]
+    assert dataset_query == {
+        "instrumentType": "EQUITY",
+        "region": "USA",
+        "delay": 1,
+        "universe": "TOP3000",
+        "limit": 100,
+        "offset": 0,
+    }
+    field_query = client.calls[1][2]["params"]
+    assert field_query["dataset.id"] == "ds1"
+
+
+def test_pagination_follows_offset_until_short_page():
+    first_page = [{"id": str(index)} for index in range(100)]
+    client = FakeCatalogClient()
+    responses = [FakeResponse({"results": first_page}), FakeResponse({"results": [{"id": "100"}]})]
+    calls = []
+
+    def request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return responses.pop(0)
+
+    client.request = request
+
+    rows = _fetch_collection(client, "/data-sets", {})
+
+    assert len(rows) == 101
+    assert [call[2]["params"]["offset"] for call in calls] == [0, 100]
+
+
+def test_pagination_follows_api_next_link():
+    client = FakeCatalogClient()
+    calls = []
+    responses = [
+        FakeResponse({"results": [{"id": "first"}], "next": "/data-sets?offset=1"}),
+        FakeResponse({"results": [{"id": "second"}], "next": None}),
+    ]
+
+    def request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return responses.pop(0)
+
+    client.request = request
+
+    rows = _fetch_collection(client, "/data-sets", {})
+
+    assert [row["id"] for row in rows] == ["first", "second"]
+    assert calls[1][1] == "/data-sets?offset=1"
+
+
+def test_catalog_store_flags_coverage_and_relative_underuse(tmp_path):
+    store = CatalogStore(tmp_path / "catalog.sqlite3")
+    snapshot = CatalogSnapshot(
+        datasets=[{"id": "ds1", "name": "Demo"}],
+        fields=[
+            {
+                "id": "field_low",
+                "dataset_id": "ds1",
+                "coverage": 0.69,
+                "usage_count": 1,
+                "description": "Low coverage field",
+            },
+            {
+                "id": "field_ok",
+                "dataset_id": "ds1",
+                "coverage": 82,
+                "usageCount": 9,
+                "description": "Well covered field",
+            },
+        ],
+        operators=[{"name": "rank", "description": "Cross-sectional rank"}],
+    )
+
+    store.replace(snapshot, min_coverage=load_coverage_threshold())
+
+    assert store.stats() == {
+        "datasets": 1,
+        "fields": 2,
+        "operators": 1,
+        "low_coverage_fields": 1,
+        "underused_fields": 1,
+    }
+    assert store.search_fields("field_low")[0]["coverage"] == 0.69
+    assert store.search_operators("rank")[0]["name"] == "rank"
+
+
+def test_build_llm_context_uses_selected_sanitized_columns(tmp_path):
+    store = CatalogStore(tmp_path / "catalog.sqlite3")
+    store.replace(
+        CatalogSnapshot(
+            datasets=[{"id": "ds1"}],
+            fields=[
+                {
+                    "id": "field_ok",
+                    "dataset_id": "ds1",
+                    "category": "fundamental",
+                    "subcategory": "quality",
+                    "type": "MATRIX",
+                    "coverage": 0.82,
+                    "description": "Catalog metadata only",
+                    "raw_value": 12345,
+                }
+            ],
+            operators=[{"name": "rank", "description": "Catalog operator"}],
+        ),
+        min_coverage=0.70,
+    )
+
+    context = store.build_llm_context("test theme", ["field_ok"])
+
+    assert context["catalog_fields"] == [
+        {
+            "id": "field_ok",
+            "dataset": "ds1",
+            "category": "fundamental",
+            "subcategory": "quality",
+            "type": "MATRIX",
+            "coverage": 0.82,
+            "description": "Catalog metadata only",
+        }
+    ]
+    assert "raw_value" not in str(context)
+    assert context["operator_catalog"] == [{"name": "rank", "description": "Catalog operator"}]

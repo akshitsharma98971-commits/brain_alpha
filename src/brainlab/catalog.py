@@ -1,0 +1,393 @@
+"""BRAIN dataset, field, and operator catalog synchronization into local SQLite."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import statistics
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from brainlab.client import BrainClient
+
+DEFAULT_DB_PATH = Path("data/catalog.sqlite3")
+DEFAULT_THRESHOLD_PATH = Path(__file__).resolve().parents[2] / "config" / "thresholds.yaml"
+PAGE_SIZE = 100
+
+
+class CatalogError(RuntimeError):
+    """Catalog response or local catalog data was not usable."""
+
+
+@dataclass(frozen=True)
+class CatalogSnapshot:
+    datasets: list[dict[str, Any]]
+    fields: list[dict[str, Any]]
+    operators: list[dict[str, Any]]
+
+
+def load_coverage_threshold(path: Path = DEFAULT_THRESHOLD_PATH) -> float:
+    try:
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        threshold = float(config["catalog"]["min_field_coverage"])
+    except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+        raise CatalogError(f"Could not read catalog coverage threshold from {path}.") from exc
+    if not 0.0 <= threshold <= 1.0:
+        raise CatalogError("catalog.min_field_coverage must be between 0 and 1.")
+    return threshold
+
+
+def _collection_page(payload: object) -> tuple[list[dict[str, Any]], object, int | None]:
+    if isinstance(payload, list):
+        rows, next_page, total = payload, None, None
+    elif isinstance(payload, dict):
+        rows = payload.get("results", payload.get("data", payload.get("items")))
+        next_page = payload.get("next")
+        total_value = payload.get("count", payload.get("total"))
+        total = _optional_count(total_value)
+    else:
+        rows, next_page, total = None, None, None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise CatalogError("BRAIN catalog response did not contain a recognized result list.")
+    if next_page is not None and not isinstance(next_page, str):
+        raise CatalogError("BRAIN catalog pagination link had an unsupported format.")
+    return rows, next_page, total
+
+
+def _fetch_collection(
+    client: BrainClient,
+    endpoint: str,
+    filters: dict[str, object],
+) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    next_url: str | None = None
+    seen_next: set[str] = set()
+    seen_pages: set[str] = set()
+    offset = 0
+    total: int | None = None
+
+    while True:
+        followed_link = next_url is not None
+        if next_url:
+            if next_url in seen_next:
+                raise CatalogError("BRAIN repeated a catalog pagination link; stopping safely.")
+            seen_next.add(next_url)
+            response = client.request("GET", next_url)
+        else:
+            params = {**filters, "limit": PAGE_SIZE, "offset": offset}
+            response = client.request("GET", endpoint, params=params)
+        page, next_page, page_total = _collection_page(response.json())
+        if next_page == "":
+            next_page = None
+        if total is None:
+            total = page_total
+        if not page:
+            break
+        fingerprint = hashlib.sha256(
+            json.dumps(page, sort_keys=True, ensure_ascii=False, default=str).encode()
+        ).hexdigest()
+        if fingerprint in seen_pages:
+            raise CatalogError("BRAIN repeated a catalog page; stopping safely.")
+        seen_pages.add(fingerprint)
+        records.extend(page)
+        if next_page is not None:
+            next_url = next_page
+            continue
+        if followed_link:
+            break
+        next_url = None
+        offset += len(page)
+        if total is not None and len(records) >= total:
+            break
+        if len(page) < PAGE_SIZE:
+            break
+    return records
+
+
+def _record_id(record: dict[str, Any], *, label: str) -> str:
+    value = record.get("id")
+    if value is None or str(value).strip() == "":
+        raise CatalogError(f"BRAIN returned a {label} without an ID.")
+    return str(value)
+
+
+def _dataset_id(record: dict[str, Any], fallback: str = "") -> str:
+    value = record.get("dataset_id", "")
+    if not value:
+        value = record.get("dataset", "")
+    if isinstance(value, dict):
+        value = value.get("id", "")
+    return str(value or fallback)
+
+
+def _coverage_fraction(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        text = str(value).strip()
+        if text.endswith("%"):
+            result = float(text[:-1]) / 100.0
+        else:
+            result = float(text)
+            if 1.0 < result <= 100.0:
+                result /= 100.0
+    except ValueError:
+        return None
+    return result if 0.0 <= result <= 1.0 else None
+
+
+def _optional_count(value: object) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (ValueError, TypeError):
+        return None
+
+
+def fetch_catalog(
+    client: BrainClient, *, region: str = "USA", delay: int = 1, universe: str = "TOP3000"
+) -> CatalogSnapshot:
+    filters: dict[str, object] = {
+        "instrumentType": "EQUITY",
+        "region": region,
+        "delay": delay,
+        "universe": universe,
+    }
+    datasets = _fetch_collection(client, "/data-sets", filters)
+    fields: list[dict[str, Any]] = []
+    for dataset in datasets:
+        dataset_id = _record_id(dataset, label="dataset")
+        dataset_fields = _fetch_collection(
+            client,
+            "/data-fields",
+            {**filters, "dataset.id": dataset_id},
+        )
+        for field in dataset_fields:
+            normalized = dict(field)
+            normalized["dataset_id"] = _dataset_id(field, fallback=dataset_id)
+            fields.append(normalized)
+    operators = _fetch_collection(client, "/operators", filters)
+    return CatalogSnapshot(datasets=datasets, fields=fields, operators=operators)
+
+
+class CatalogStore:
+    def __init__(self, path: Path = DEFAULT_DB_PATH) -> None:
+        self.path = path
+
+    def _connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self.path)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    def _ensure_schema(self, connection: sqlite3.Connection) -> None:
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS datasets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT '',
+                subcategory TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                raw_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS fields (
+                id TEXT PRIMARY KEY,
+                dataset_id TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT '',
+                subcategory TEXT NOT NULL DEFAULT '',
+                data_type TEXT NOT NULL DEFAULT '',
+                coverage REAL,
+                description TEXT NOT NULL DEFAULT '',
+                usage_count INTEGER,
+                low_coverage INTEGER NOT NULL DEFAULT 0,
+                underused INTEGER NOT NULL DEFAULT 0,
+                raw_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_fields_dataset ON fields(dataset_id);
+            CREATE INDEX IF NOT EXISTS idx_fields_coverage ON fields(coverage);
+            CREATE TABLE IF NOT EXISTS operators (
+                name TEXT PRIMARY KEY,
+                category TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                raw_json TEXT NOT NULL
+            );
+            """
+        )
+
+    def replace(self, snapshot: CatalogSnapshot, *, min_coverage: float) -> None:
+        usage_counts = [
+            count
+            for field in snapshot.fields
+            if (count := _optional_count(field.get("usage_count", field.get("usageCount"))))
+            is not None
+        ]
+        median_usage = statistics.median(usage_counts) if usage_counts else None
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            connection.execute("DELETE FROM datasets")
+            connection.execute("DELETE FROM fields")
+            connection.execute("DELETE FROM operators")
+            for dataset in snapshot.datasets:
+                dataset_id = _record_id(dataset, label="dataset")
+                connection.execute(
+                    "INSERT INTO datasets VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        dataset_id,
+                        str(dataset.get("name", "")),
+                        str(dataset.get("category", "")),
+                        str(dataset.get("subcategory", "")),
+                        str(dataset.get("description", "")),
+                        json.dumps(dataset, ensure_ascii=False, default=str),
+                    ),
+                )
+            for field in snapshot.fields:
+                field_id = _record_id(field, label="data field")
+                coverage = _coverage_fraction(field.get("coverage"))
+                usage = _optional_count(field.get("usage_count", field.get("usageCount")))
+                underused = int(
+                    median_usage is not None and usage is not None and usage < median_usage
+                )
+                connection.execute(
+                    "INSERT INTO fields VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        field_id,
+                        _dataset_id(field),
+                        str(field.get("category", "")),
+                        str(field.get("subcategory", "")),
+                        str(field.get("type", field.get("data_type", ""))),
+                        coverage,
+                        str(field.get("description", "")),
+                        usage,
+                        int(coverage is not None and coverage < min_coverage),
+                        underused,
+                        json.dumps(field, ensure_ascii=False, default=str),
+                    ),
+                )
+            for operator in snapshot.operators:
+                name = operator.get("name", operator.get("id", operator.get("operator")))
+                if name is None or str(name).strip() == "":
+                    raise CatalogError("BRAIN returned an operator without a name or ID.")
+                connection.execute(
+                    "INSERT INTO operators VALUES (?, ?, ?, ?)",
+                    (
+                        str(name),
+                        str(operator.get("category", "")),
+                        str(operator.get("description", "")),
+                        json.dumps(operator, ensure_ascii=False, default=str),
+                    ),
+                )
+
+    def stats(self) -> dict[str, int]:
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            return {
+                "datasets": connection.execute("SELECT COUNT(*) FROM datasets").fetchone()[0],
+                "fields": connection.execute("SELECT COUNT(*) FROM fields").fetchone()[0],
+                "operators": connection.execute("SELECT COUNT(*) FROM operators").fetchone()[0],
+                "low_coverage_fields": connection.execute(
+                    "SELECT COUNT(*) FROM fields WHERE low_coverage = 1"
+                ).fetchone()[0],
+                "underused_fields": connection.execute(
+                    "SELECT COUNT(*) FROM fields WHERE underused = 1"
+                ).fetchone()[0],
+            }
+
+    def search_fields(self, query: str, *, limit: int = 25) -> list[dict[str, Any]]:
+        pattern = f"%{query}%"
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            rows = connection.execute(
+                """
+                SELECT id, dataset_id, category, subcategory, data_type, coverage,
+                       description, usage_count, low_coverage, underused
+                FROM fields
+                WHERE id LIKE ? OR dataset_id LIKE ? OR category LIKE ?
+                   OR subcategory LIKE ? OR description LIKE ?
+                ORDER BY low_coverage ASC, coverage DESC, id ASC
+                LIMIT ?
+                """,
+                (pattern, pattern, pattern, pattern, pattern, limit),
+            )
+            return [dict(row) for row in rows]
+
+    def search_operators(self, query: str = "", *, limit: int = 100) -> list[dict[str, Any]]:
+        pattern = f"%{query}%"
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            rows = connection.execute(
+                """
+                SELECT name, category, description
+                FROM operators
+                WHERE name LIKE ? OR category LIKE ? OR description LIKE ?
+                ORDER BY name
+                LIMIT ?
+                """,
+                (pattern, pattern, pattern, limit),
+            )
+            return [dict(row) for row in rows]
+
+    def build_llm_context(
+        self,
+        theme: str,
+        field_ids: list[str],
+        *,
+        used_field_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Build adapter input from catalog columns only; omit raw API payloads."""
+        if not field_ids or len(field_ids) > 100:
+            raise CatalogError("Select between 1 and 100 catalog field IDs for the LLM context.")
+        if len(set(field_ids)) != len(field_ids):
+            raise CatalogError("The selected field IDs contain duplicates.")
+        placeholders = ",".join("?" for _ in field_ids)
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            fields = connection.execute(
+                f"""
+                SELECT id, dataset_id, category, subcategory, data_type, coverage, description
+                FROM fields WHERE id IN ({placeholders})
+                """,
+                field_ids,
+            ).fetchall()
+            found = {row["id"] for row in fields}
+            missing = set(field_ids) - found
+            if missing:
+                raise CatalogError("Some selected field IDs are not in the local catalog.")
+            operator_count = connection.execute("SELECT COUNT(*) FROM operators").fetchone()[0]
+            if operator_count == 0:
+                raise CatalogError("No operators are in the local catalog. Run catalog sync first.")
+            if operator_count > 300:
+                raise CatalogError(
+                    "The catalog has more operators than the adapter context limit; "
+                    "operator selection will be added after live catalog inspection."
+                )
+            operators = connection.execute(
+                "SELECT name, description FROM operators ORDER BY name"
+            ).fetchall()
+
+        field_by_id = {row["id"]: row for row in fields}
+        selected_fields = []
+        for field_id in field_ids:
+            row = field_by_id[field_id]
+            selected_fields.append(
+                {
+                    "id": row["id"],
+                    "dataset": row["dataset_id"],
+                    "category": row["category"],
+                    "subcategory": row["subcategory"],
+                    "type": row["data_type"],
+                    "coverage": row["coverage"],
+                    "description": row["description"],
+                }
+            )
+        return {
+            "theme": theme,
+            "catalog_fields": selected_fields,
+            "operator_catalog": [dict(row) for row in operators],
+            "used_field_ids": used_field_ids or [],
+            "alpha_metrics": [],
+            "journal_summaries": [],
+        }
