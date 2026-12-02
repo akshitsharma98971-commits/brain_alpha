@@ -1,9 +1,12 @@
+import pytest
+
 from brainlab.catalog import (
     CatalogSnapshot,
     CatalogStore,
     _fetch_collection,
     fetch_catalog,
     load_coverage_threshold,
+    sync_catalog,
 )
 
 
@@ -199,3 +202,56 @@ def test_build_llm_context_uses_selected_sanitized_columns(tmp_path):
     ]
     assert "raw_value" not in str(context)
     assert context["operator_catalog"] == [{"name": "rank", "description": "Catalog operator"}]
+
+
+def test_sync_catalog_resumes_from_completed_datasets(tmp_path):
+    store = CatalogStore(tmp_path / "catalog.sqlite3")
+    fail_second = True
+    fetched_datasets: list[str] = []
+
+    class ResumableClient:
+        def request(self, method, path, **kwargs):
+            params = kwargs.get("params", {})
+            if path == "/data-sets":
+                return FakeResponse({"count": 2, "results": [{"id": "ds1"}, {"id": "ds2"}]})
+            if path == "/data-fields":
+                ds_id = params["dataset.id"]
+                fetched_datasets.append(ds_id)
+                if ds_id == "ds2" and fail_second:
+                    raise RuntimeError("transient interruption")
+                return FakeResponse(
+                    {
+                        "count": 1,
+                        "results": [
+                            {
+                                "id": f"{ds_id}_f1",
+                                "coverage": 0.9,
+                                "userCount": 5 if ds_id == "ds1" else 20,
+                                "category": {"id": "cat", "name": "Category"},
+                            }
+                        ],
+                    }
+                )
+            if path == "/operators":
+                return FakeResponse([{"name": "rank", "description": "Rank"}])
+            raise AssertionError(f"Unexpected path: {path}")
+
+    client = ResumableClient()
+    with pytest.raises(RuntimeError, match="transient interruption"):
+        sync_catalog(client, store, min_coverage=0.70, resume=False)
+
+    assert fetched_datasets == ["ds1", "ds2"]
+    assert store.stats()["fields"] == 1
+
+    fail_second = False
+    fetched_datasets.clear()
+    stats = sync_catalog(client, store, min_coverage=0.70, resume=True)
+
+    assert fetched_datasets == ["ds2"]
+    assert stats == {
+        "datasets": 2,
+        "fields": 2,
+        "operators": 1,
+        "low_coverage_fields": 0,
+        "underused_fields": 1,
+    }

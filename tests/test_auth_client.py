@@ -222,3 +222,23 @@ def test_client_persists_and_reuses_session_cookies(tmp_path):
         "POST /authentication should not run while cached cookie is valid"
     )
     second_client.login()
+
+
+def test_client_retries_get_on_connection_error():
+    settings = Settings(email="local@example.test", password="local-secret", max_retries=2)
+    client = BrainClient(settings, cookie_path=None, sleep_fn=lambda _: None)
+    client._authenticated = True
+    success = _successful_response()
+    calls = 0
+
+    def flaky_request(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise requests.ConnectionError("RemoteDisconnected")
+        return success
+
+    client.session.request = flaky_request
+
+    assert client.request("GET", "/data-sets").status_code == 200
+    assert calls == 2

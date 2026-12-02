@@ -19,8 +19,8 @@ from brainlab.catalog import (
     DEFAULT_DB_PATH,
     CatalogError,
     CatalogStore,
-    fetch_catalog,
     load_coverage_threshold,
+    sync_catalog,
 )
 from brainlab.client import BrainClient
 from brainlab.config import load_openai_settings, load_settings
@@ -85,6 +85,9 @@ def catalog_sync(
     delay: Annotated[int, typer.Option("--delay")] = 1,
     universe: Annotated[str, typer.Option("--universe")] = "TOP3000",
     database: Annotated[Path, typer.Option("--db")] = DEFAULT_DB_PATH,
+    resume: Annotated[
+        bool, typer.Option("--resume", help="Resume an interrupted sync for the same scope.")
+    ] = False,
 ) -> None:
     """Download datasets, fields, and operators into the ignored local SQLite catalog."""
     supported_regions = {
@@ -108,14 +111,16 @@ def catalog_sync(
         raise typer.BadParameter("Use a supported region, delay 1, and TOP3000/TOP1000/TOP500.")
     try:
         threshold = load_coverage_threshold()
-        snapshot = fetch_catalog(
+        stats = sync_catalog(
             BrainClient(load_settings()),
+            CatalogStore(database),
             region=region,
             delay=delay,
             universe=universe,
+            min_coverage=threshold,
+            resume=resume,
             progress_fn=typer.echo,
         )
-        CatalogStore(database).replace(snapshot, min_coverage=threshold)
     except (
         CatalogError,
         ValueError,
@@ -125,8 +130,8 @@ def catalog_sync(
     ) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(
-        f"Synced {len(snapshot.datasets)} datasets, {len(snapshot.fields)} fields, "
-        f"and {len(snapshot.operators)} operators into {database}."
+        f"Synced {stats['datasets']} datasets, {stats['fields']} fields, "
+        f"and {stats['operators']} operators into {database}."
     )
 
 

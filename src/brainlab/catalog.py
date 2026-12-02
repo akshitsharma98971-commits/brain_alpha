@@ -199,6 +199,66 @@ def fetch_catalog(
     return CatalogSnapshot(datasets=datasets, fields=fields, operators=operators)
 
 
+def sync_catalog(
+    client: BrainClient,
+    store: CatalogStore,
+    *,
+    region: str = "USA",
+    delay: int = 1,
+    universe: str = "TOP3000",
+    min_coverage: float,
+    resume: bool = False,
+    progress_fn: Callable[[str], None] | None = None,
+) -> dict[str, int]:
+    """Incrementally sync catalog metadata into SQLite with optional resume support."""
+    filters: dict[str, object] = {
+        "instrumentType": "EQUITY",
+        "region": region,
+        "delay": delay,
+        "universe": universe,
+    }
+    scope = f"{region}:{delay}:{universe}"
+    resumed = store.load_incomplete_sync(scope) if resume else None
+    if resumed is not None:
+        datasets, completed_ids = resumed
+        if progress_fn:
+            progress_fn(
+                f"Resuming {region} {universe} sync ({len(completed_ids)}/{len(datasets)} done)..."
+            )
+    else:
+        if progress_fn:
+            progress_fn(f"Fetching datasets for {region} {universe} (delay={delay})...")
+        datasets = _fetch_collection(client, "/data-sets", filters)
+        store.start_sync(scope, datasets)
+        completed_ids = set()
+        if progress_fn:
+            progress_fn(f"Found {len(datasets)} datasets. Syncing data fields...")
+
+    for index, dataset in enumerate(datasets, start=1):
+        dataset_id = _record_id(dataset, label="dataset")
+        if dataset_id in completed_ids:
+            continue
+        if progress_fn and (index == 1 or index % 25 == 0 or index == len(datasets)):
+            progress_fn(f"Syncing dataset {index}/{len(datasets)}: {dataset_id}")
+        dataset_fields = _fetch_collection(
+            client,
+            "/data-fields",
+            {**filters, "dataset.id": dataset_id},
+        )
+        normalized_fields = []
+        for field in dataset_fields:
+            normalized = dict(field)
+            normalized["dataset_id"] = _dataset_id(field, fallback=dataset_id)
+            normalized_fields.append(normalized)
+        store.record_dataset_fields(dataset_id, normalized_fields, min_coverage=min_coverage)
+
+    if progress_fn:
+        progress_fn("Fetching operators...")
+    operators = _fetch_collection(client, "/operators", filters)
+    store.finish_sync(operators)
+    return store.stats()
+
+
 class CatalogStore:
     def __init__(self, path: Path = DEFAULT_DB_PATH) -> None:
         self.path = path
@@ -241,68 +301,159 @@ class CatalogStore:
                 description TEXT NOT NULL DEFAULT '',
                 raw_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS sync_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                scope TEXT NOT NULL,
+                datasets_json TEXT NOT NULL,
+                completed_datasets_json TEXT NOT NULL,
+                complete INTEGER NOT NULL DEFAULT 0
+            );
             """
         )
 
-    def replace(self, snapshot: CatalogSnapshot, *, min_coverage: float) -> None:
-        usage_counts = [
-            count for field in snapshot.fields if (count := _usage_count(field)) is not None
-        ]
-        median_usage = statistics.median(usage_counts) if usage_counts else None
+    def _insert_datasets(
+        self, connection: sqlite3.Connection, datasets: list[dict[str, Any]]
+    ) -> None:
+        for dataset in datasets:
+            dataset_id = _record_id(dataset, label="dataset")
+            connection.execute(
+                "INSERT OR REPLACE INTO datasets VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    dataset_id,
+                    str(dataset.get("name", "")),
+                    _label(dataset.get("category")),
+                    _label(dataset.get("subcategory")),
+                    str(dataset.get("description", "")),
+                    json.dumps(dataset, ensure_ascii=False, default=str),
+                ),
+            )
+
+    def _insert_fields(
+        self,
+        connection: sqlite3.Connection,
+        fields: list[dict[str, Any]],
+        *,
+        min_coverage: float,
+    ) -> None:
+        for field in fields:
+            field_id = _record_id(field, label="data field")
+            coverage = _coverage_fraction(field.get("coverage"))
+            usage = _usage_count(field)
+            connection.execute(
+                "INSERT OR REPLACE INTO fields VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    field_id,
+                    _dataset_id(field),
+                    _label(field.get("category")),
+                    _label(field.get("subcategory")),
+                    str(field.get("type", field.get("data_type", ""))),
+                    coverage,
+                    str(field.get("description", "")),
+                    usage,
+                    int(coverage is not None and coverage < min_coverage),
+                    0,
+                    json.dumps(field, ensure_ascii=False, default=str),
+                ),
+            )
+
+    def _insert_operators(
+        self, connection: sqlite3.Connection, operators: list[dict[str, Any]]
+    ) -> None:
+        for operator in operators:
+            name = operator.get("name", operator.get("id", operator.get("operator")))
+            if name is None or str(name).strip() == "":
+                raise CatalogError("BRAIN returned an operator without a name or ID.")
+            connection.execute(
+                "INSERT OR REPLACE INTO operators VALUES (?, ?, ?, ?)",
+                (
+                    str(name),
+                    str(operator.get("category", "")),
+                    str(operator.get("description", "")),
+                    json.dumps(operator, ensure_ascii=False, default=str),
+                ),
+            )
+
+    def _recompute_underused(self, connection: sqlite3.Connection) -> None:
+        rows = connection.execute(
+            "SELECT usage_count FROM fields WHERE usage_count IS NOT NULL"
+        ).fetchall()
+        usage_counts = [int(row[0]) for row in rows]
+        if not usage_counts:
+            connection.execute("UPDATE fields SET underused = 0")
+            return
+        median_usage = statistics.median(usage_counts)
+        connection.execute(
+            "UPDATE fields SET underused = CASE "
+            "WHEN usage_count IS NOT NULL AND usage_count < ? THEN 1 ELSE 0 END",
+            (median_usage,),
+        )
+
+    def load_incomplete_sync(self, scope: str) -> tuple[list[dict[str, Any]], set[str]] | None:
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            row = connection.execute(
+                "SELECT scope, datasets_json, completed_datasets_json, complete "
+                "FROM sync_meta WHERE id = 1"
+            ).fetchone()
+        if not row or row["complete"] or row["scope"] != scope:
+            return None
+        try:
+            datasets = json.loads(row["datasets_json"])
+            completed = json.loads(row["completed_datasets_json"])
+        except ValueError:
+            return None
+        if not isinstance(datasets, list) or not isinstance(completed, list):
+            return None
+        return datasets, {str(item) for item in completed}
+
+    def start_sync(self, scope: str, datasets: list[dict[str, Any]]) -> None:
         with self._connect() as connection:
             self._ensure_schema(connection)
             connection.execute("DELETE FROM datasets")
             connection.execute("DELETE FROM fields")
             connection.execute("DELETE FROM operators")
-            for dataset in snapshot.datasets:
-                dataset_id = _record_id(dataset, label="dataset")
-                connection.execute(
-                    "INSERT INTO datasets VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        dataset_id,
-                        str(dataset.get("name", "")),
-                        _label(dataset.get("category")),
-                        _label(dataset.get("subcategory")),
-                        str(dataset.get("description", "")),
-                        json.dumps(dataset, ensure_ascii=False, default=str),
-                    ),
-                )
-            for field in snapshot.fields:
-                field_id = _record_id(field, label="data field")
-                coverage = _coverage_fraction(field.get("coverage"))
-                usage = _usage_count(field)
-                underused = int(
-                    median_usage is not None and usage is not None and usage < median_usage
-                )
-                connection.execute(
-                    "INSERT INTO fields VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        field_id,
-                        _dataset_id(field),
-                        _label(field.get("category")),
-                        _label(field.get("subcategory")),
-                        str(field.get("type", field.get("data_type", ""))),
-                        coverage,
-                        str(field.get("description", "")),
-                        usage,
-                        int(coverage is not None and coverage < min_coverage),
-                        underused,
-                        json.dumps(field, ensure_ascii=False, default=str),
-                    ),
-                )
-            for operator in snapshot.operators:
-                name = operator.get("name", operator.get("id", operator.get("operator")))
-                if name is None or str(name).strip() == "":
-                    raise CatalogError("BRAIN returned an operator without a name or ID.")
-                connection.execute(
-                    "INSERT INTO operators VALUES (?, ?, ?, ?)",
-                    (
-                        str(name),
-                        str(operator.get("category", "")),
-                        str(operator.get("description", "")),
-                        json.dumps(operator, ensure_ascii=False, default=str),
-                    ),
-                )
+            self._insert_datasets(connection, datasets)
+            connection.execute(
+                "INSERT OR REPLACE INTO sync_meta VALUES (1, ?, ?, '[]', 0)",
+                (scope, json.dumps(datasets, ensure_ascii=False, default=str)),
+            )
+
+    def record_dataset_fields(
+        self, dataset_id: str, fields: list[dict[str, Any]], *, min_coverage: float
+    ) -> None:
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            self._insert_fields(connection, fields, min_coverage=min_coverage)
+            row = connection.execute(
+                "SELECT completed_datasets_json FROM sync_meta WHERE id = 1"
+            ).fetchone()
+            completed = json.loads(row["completed_datasets_json"]) if row else []
+            if dataset_id not in completed:
+                completed.append(dataset_id)
+            connection.execute(
+                "UPDATE sync_meta SET completed_datasets_json = ? WHERE id = 1",
+                (json.dumps(completed),),
+            )
+
+    def finish_sync(self, operators: list[dict[str, Any]]) -> None:
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            connection.execute("DELETE FROM operators")
+            self._insert_operators(connection, operators)
+            self._recompute_underused(connection)
+            connection.execute("UPDATE sync_meta SET complete = 1 WHERE id = 1")
+
+    def replace(self, snapshot: CatalogSnapshot, *, min_coverage: float) -> None:
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            connection.execute("DELETE FROM datasets")
+            connection.execute("DELETE FROM fields")
+            connection.execute("DELETE FROM operators")
+            self._insert_datasets(connection, snapshot.datasets)
+            self._insert_fields(connection, snapshot.fields, min_coverage=min_coverage)
+            self._insert_operators(connection, snapshot.operators)
+            self._recompute_underused(connection)
+            connection.execute("DELETE FROM sync_meta")
 
     def stats(self) -> dict[str, int]:
         with self._connect() as connection:

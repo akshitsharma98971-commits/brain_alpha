@@ -71,14 +71,21 @@ class BrainClient:
             url = path_or_url
         else:
             url = urljoin(f"{self.settings.base_url}/", path_or_url.lstrip("/"))
+        safe_read = method.upper() in {"GET", "HEAD", "OPTIONS"}
         for attempt in range(self.settings.max_retries + 1):
             self._pace()
-            response = self.session.request(
-                method,
-                url,
-                timeout=self.settings.timeout_seconds,
-                **kwargs,
-            )
+            try:
+                response = self.session.request(
+                    method,
+                    url,
+                    timeout=self.settings.timeout_seconds,
+                    **kwargs,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                if safe_read and attempt < self.settings.max_retries:
+                    self._sleep(_retry_delay(None, attempt, self._random))
+                    continue
+                raise
             logger.debug("BRAIN %s %s -> %s", method.upper(), _safe_url(url), response.status_code)
             if response.status_code == 401 and attempt == 0:
                 self._authenticated = False
@@ -91,11 +98,7 @@ class BrainClient:
                 continue
             # Retrying a POST after a server error can create a duplicate simulation.
             # Retry only safe reads for 5xx responses; 429 remains server-directed.
-            if (
-                response.status_code >= 500
-                and method.upper() in {"GET", "HEAD", "OPTIONS"}
-                and attempt < self.settings.max_retries
-            ):
+            if response.status_code >= 500 and safe_read and attempt < self.settings.max_retries:
                 self._sleep(_retry_delay(None, attempt, self._random))
                 continue
             response.raise_for_status()
