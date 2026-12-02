@@ -182,7 +182,7 @@ def fetch_catalog(
     fields: list[dict[str, Any]] = []
     for index, dataset in enumerate(datasets, start=1):
         dataset_id = _record_id(dataset, label="dataset")
-        if progress_fn and (index == 1 or index % 25 == 0 or index == len(datasets)):
+        if progress_fn:
             progress_fn(f"Syncing dataset {index}/{len(datasets)}: {dataset_id}")
         dataset_fields = _fetch_collection(
             client,
@@ -238,7 +238,7 @@ def sync_catalog(
         dataset_id = _record_id(dataset, label="dataset")
         if dataset_id in completed_ids:
             continue
-        if progress_fn and (index == 1 or index % 25 == 0 or index == len(datasets)):
+        if progress_fn:
             progress_fn(f"Syncing dataset {index}/{len(datasets)}: {dataset_id}")
         dataset_fields = _fetch_collection(
             client,
