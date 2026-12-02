@@ -64,7 +64,7 @@ def test_fetch_catalog_uses_filters_and_dataset_id():
         "region": "USA",
         "delay": 1,
         "universe": "TOP3000",
-        "limit": 100,
+        "limit": 50,
         "offset": 0,
     }
     field_query = client.calls[1][2]["params"]
@@ -72,9 +72,9 @@ def test_fetch_catalog_uses_filters_and_dataset_id():
 
 
 def test_pagination_follows_offset_until_short_page():
-    first_page = [{"id": str(index)} for index in range(100)]
+    first_page = [{"id": str(index)} for index in range(50)]
     client = FakeCatalogClient()
-    responses = [FakeResponse({"results": first_page}), FakeResponse({"results": [{"id": "100"}]})]
+    responses = [FakeResponse({"results": first_page}), FakeResponse({"results": [{"id": "50"}]})]
     calls = []
 
     def request(method, path, **kwargs):
@@ -85,8 +85,25 @@ def test_pagination_follows_offset_until_short_page():
 
     rows = _fetch_collection(client, "/data-sets", {})
 
-    assert len(rows) == 101
-    assert [call[2]["params"]["offset"] for call in calls] == [0, 100]
+    assert len(rows) == 51
+    assert [call[2]["params"]["offset"] for call in calls] == [0, 50]
+
+
+def test_unpaginated_list_stops_after_single_request():
+    client = FakeCatalogClient()
+    operators = [{"name": f"op_{index}"} for index in range(85)]
+    calls = []
+
+    def request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return FakeResponse(operators)
+
+    client.request = request
+
+    rows = _fetch_collection(client, "/operators", {})
+
+    assert len(rows) == 85
+    assert len(calls) == 1
 
 
 def test_pagination_follows_api_next_link():

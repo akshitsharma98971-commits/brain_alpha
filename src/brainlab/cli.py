@@ -109,7 +109,11 @@ def catalog_sync(
     try:
         threshold = load_coverage_threshold()
         snapshot = fetch_catalog(
-            BrainClient(load_settings()), region=region, delay=delay, universe=universe
+            BrainClient(load_settings()),
+            region=region,
+            delay=delay,
+            universe=universe,
+            progress_fn=typer.echo,
         )
         CatalogStore(database).replace(snapshot, min_coverage=threshold)
     except (

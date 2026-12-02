@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import statistics
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ from brainlab.client import BrainClient
 
 DEFAULT_DB_PATH = Path("data/catalog.sqlite3")
 DEFAULT_THRESHOLD_PATH = Path(__file__).resolve().parents[2] / "config" / "thresholds.yaml"
-PAGE_SIZE = 100
+PAGE_SIZE = 50
 
 
 class CatalogError(RuntimeError):
@@ -43,7 +44,7 @@ def load_coverage_threshold(path: Path = DEFAULT_THRESHOLD_PATH) -> float:
 
 def _collection_page(payload: object) -> tuple[list[dict[str, Any]], object, int | None]:
     if isinstance(payload, list):
-        rows, next_page, total = payload, None, None
+        rows, next_page, total = payload, None, len(payload)
     elif isinstance(payload, dict):
         rows = payload.get("results", payload.get("data", payload.get("items")))
         next_page = payload.get("next")
@@ -147,8 +148,25 @@ def _optional_count(value: object) -> int | None:
         return None
 
 
+def _label(value: object) -> str:
+    if isinstance(value, dict):
+        return str(value.get("name") or value.get("id") or "")
+    return str(value or "")
+
+
+def _usage_count(record: dict[str, Any]) -> int | None:
+    return _optional_count(
+        record.get("usage_count", record.get("usageCount", record.get("userCount")))
+    )
+
+
 def fetch_catalog(
-    client: BrainClient, *, region: str = "USA", delay: int = 1, universe: str = "TOP3000"
+    client: BrainClient,
+    *,
+    region: str = "USA",
+    delay: int = 1,
+    universe: str = "TOP3000",
+    progress_fn: Callable[[str], None] | None = None,
 ) -> CatalogSnapshot:
     filters: dict[str, object] = {
         "instrumentType": "EQUITY",
@@ -156,10 +174,16 @@ def fetch_catalog(
         "delay": delay,
         "universe": universe,
     }
+    if progress_fn:
+        progress_fn(f"Fetching datasets for {region} {universe} (delay={delay})...")
     datasets = _fetch_collection(client, "/data-sets", filters)
+    if progress_fn:
+        progress_fn(f"Found {len(datasets)} datasets. Syncing data fields...")
     fields: list[dict[str, Any]] = []
-    for dataset in datasets:
+    for index, dataset in enumerate(datasets, start=1):
         dataset_id = _record_id(dataset, label="dataset")
+        if progress_fn and (index == 1 or index % 25 == 0 or index == len(datasets)):
+            progress_fn(f"Syncing dataset {index}/{len(datasets)}: {dataset_id}")
         dataset_fields = _fetch_collection(
             client,
             "/data-fields",
@@ -169,6 +193,8 @@ def fetch_catalog(
             normalized = dict(field)
             normalized["dataset_id"] = _dataset_id(field, fallback=dataset_id)
             fields.append(normalized)
+    if progress_fn:
+        progress_fn("Fetching operators...")
     operators = _fetch_collection(client, "/operators", filters)
     return CatalogSnapshot(datasets=datasets, fields=fields, operators=operators)
 
@@ -220,10 +246,7 @@ class CatalogStore:
 
     def replace(self, snapshot: CatalogSnapshot, *, min_coverage: float) -> None:
         usage_counts = [
-            count
-            for field in snapshot.fields
-            if (count := _optional_count(field.get("usage_count", field.get("usageCount"))))
-            is not None
+            count for field in snapshot.fields if (count := _usage_count(field)) is not None
         ]
         median_usage = statistics.median(usage_counts) if usage_counts else None
         with self._connect() as connection:
@@ -238,8 +261,8 @@ class CatalogStore:
                     (
                         dataset_id,
                         str(dataset.get("name", "")),
-                        str(dataset.get("category", "")),
-                        str(dataset.get("subcategory", "")),
+                        _label(dataset.get("category")),
+                        _label(dataset.get("subcategory")),
                         str(dataset.get("description", "")),
                         json.dumps(dataset, ensure_ascii=False, default=str),
                     ),
@@ -247,7 +270,7 @@ class CatalogStore:
             for field in snapshot.fields:
                 field_id = _record_id(field, label="data field")
                 coverage = _coverage_fraction(field.get("coverage"))
-                usage = _optional_count(field.get("usage_count", field.get("usageCount")))
+                usage = _usage_count(field)
                 underused = int(
                     median_usage is not None and usage is not None and usage < median_usage
                 )
@@ -256,8 +279,8 @@ class CatalogStore:
                     (
                         field_id,
                         _dataset_id(field),
-                        str(field.get("category", "")),
-                        str(field.get("subcategory", "")),
+                        _label(field.get("category")),
+                        _label(field.get("subcategory")),
                         str(field.get("type", field.get("data_type", ""))),
                         coverage,
                         str(field.get("description", "")),
