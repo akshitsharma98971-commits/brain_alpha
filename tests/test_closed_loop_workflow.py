@@ -903,3 +903,57 @@ def test_region_agnostic_and_super_alpha_multi_simulations(tmp_path):
     assert client.posts[1]["type"] == "SUPER"
     assert client.posts[1]["selection"] == "sharpe > 1.58"
     assert sup["alpha_id"] == "super-alpha-1"
+
+
+def test_principles_engine_pairs_fields_and_injects_book_guidance(tmp_path):
+    from brainlab.principles import get_principles_prompt, prioritize_complementary_fields
+    from brainlab.research import build_context
+
+    prompt = get_principles_prompt("Analyst")
+    assert "Grinold & Kahn" in prompt
+    assert "group_neutralize" in prompt
+
+    store = CatalogStore(tmp_path / "catalog.sqlite3")
+    store.replace(
+        CatalogSnapshot(
+            datasets=[{"id": "ds_anl", "name": "Analyst", "category": "Analyst"}],
+            fields=[
+                {
+                    "id": "anl_misc_a",
+                    "dataset_id": "ds_anl",
+                    "category": "Analyst",
+                    "type": "MATRIX",
+                    "coverage": 0.99,
+                },
+                {
+                    "id": "anl_eps_up",
+                    "dataset_id": "ds_anl",
+                    "category": "Analyst",
+                    "type": "MATRIX",
+                    "coverage": 0.91,
+                },
+                {
+                    "id": "anl_eps_dn",
+                    "dataset_id": "ds_anl",
+                    "category": "Analyst",
+                    "type": "MATRIX",
+                    "coverage": 0.90,
+                },
+            ],
+            operators=[{"name": "rank", "description": "Rank"}],
+        ),
+        min_coverage=0.70,
+    )
+    ctx = build_context(
+        store,
+        "analyst revision",
+        used_field_ids=[],
+        dataset_category="Analyst",
+    )
+    assert ctx.catalog_fields[0].field_id == "anl_eps_up"
+    assert ctx.catalog_fields[1].field_id == "anl_eps_dn"
+    assert any("BOOK PRINCIPLES [Analyst" in note for note in ctx.journal_summaries)
+    reordered = prioritize_complementary_fields(
+        [{"id": "x"}, {"id": "y_up"}, {"id": "y_dn"}], dataset_category="Analyst"
+    )
+    assert [r["id"] for r in reordered[:2]] == ["y_up", "y_dn"]

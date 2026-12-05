@@ -7,6 +7,7 @@ from typing import Any
 
 from brainlab.diagnostics import Diagnosis, apply_deterministic_refinement, diagnose_trial
 from brainlab.llm import AlphaIdea, SanitizedResearchContext
+from brainlab.principles import get_checker_principles_prompt
 from brainlab.validation import GateResult, auto_repair_idea, validate_idea
 
 
@@ -75,7 +76,11 @@ class AlphaChecker:
                 for g in gates
                 if g.hard_gate and g.passed is not True
             )
+            checker_guide = get_checker_principles_prompt(
+                idea.dataset_category or idea.category_target
+            )
             prompt_diag = (
+                f"{checker_guide}\n"
                 f"Iteration {iteration}/{max_iterations}. Metrics: "
                 f"Sharpe={metrics.get('sharpe')}, Fitness={metrics.get('fitness')}, "
                 f"Turnover={metrics.get('turnover')}, Margin_bps={metrics.get('margin')}, "

@@ -19,6 +19,7 @@ from brainlab.checker import AlphaChecker
 from brainlab.diagnostics import Diagnosis
 from brainlab.ledger import TrialLedger
 from brainlab.llm import AlphaIdea, SanitizedResearchContext
+from brainlab.principles import get_principles_prompt, prioritize_complementary_fields
 from brainlab.pyramid import PyramidGap, find_pyramid_gaps
 from brainlab.simulator import BudgetExceeded, SimulationTask, StopRequested
 from brainlab.validation import auto_repair_idea, evaluate_gates, load_thresholds, validate_idea
@@ -300,12 +301,16 @@ def build_context(
         if len(diverse) >= 3:
             fields = diverse
     fields.sort(key=relevance, reverse=True)
+    fields = prioritize_complementary_fields(fields, dataset_category=dataset_category)
     fields = fields[:100]
     if not fields:
         raise ValueError("The local catalog has no fields. Run 'brainlab catalog sync' first.")
     operators = catalog.search_operators(limit=300)
     if not operators:
         raise ValueError("The local catalog has no operators. Run 'brainlab catalog sync' first.")
+    inferred_cat = dataset_category or str(fields[0].get("category", "") or "")
+    principle_note = get_principles_prompt(inferred_cat, theme)
+    combined_notes = [principle_note, *(journal_summaries or [])]
     context_fields = [
         {
             "id": row["id"],
@@ -324,7 +329,7 @@ def build_context(
         "operator_catalog": operators,
         "used_field_ids": used_field_ids,
         "alpha_metrics": [],
-        "journal_summaries": (journal_summaries or [])[:100],
+        "journal_summaries": combined_notes[:100],
     }
     return SanitizedResearchContext.model_validate(payload)
 
