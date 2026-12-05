@@ -77,11 +77,11 @@ The research agent is built on four core pillars:
 
 ## 3. Dual-AI Generator & Checker/Refiner Loop
 
-- **Generator AI (`LLM_PROVIDER`):** Creates orthogonal alpha hypotheses and FastExpr expressions (supports **Groq** via `GROQ_API_KEY` or `GRAQ_API_KEY`, **Gemini** via `GEMINI_API_KEY`, and **OpenAI** via `OPENAI_API_KEY`).
-  - Groq requests are automatically compact-serialized and sub-batched (`<= 3` ideas/call) with adaptive `413`/`429` TPM retry handling.
+- **Generator AI (`LLM_PROVIDER`):** Creates orthogonal alpha hypotheses and FastExpr expressions (supports **DeepSeek** via `DEEPSEEK_API_KEY`, **Groq** via `GROQ_API_KEY` or `GRAQ_API_KEY`, **Gemini** via `GEMINI_API_KEY`, and **OpenAI** via `OPENAI_API_KEY`).
+  - DeepSeek uses `deepseek-chat` with JSON object schema enforcement; Groq requests are automatically compact-serialized and sub-batched (`<= 3` ideas/call) with adaptive `413`/`429` TPM retry handling.
 - **Checker / Refiner AI (`CHECKER_LLM_PROVIDER`):** Independently checks simulated metrics and refines viable candidates across multiple simulation rounds:
-  - If you configure a second API key (e.g., `GEMINI_API_KEY` or `OPENAI_API_KEY` alongside `GROQ_API_KEY`/`GRAQ_API_KEY`), the Checker automatically uses that separate AI provider.
-  - If only one key is configured (e.g., `GRAQ_API_KEY`), the Checker automatically runs on a second distinct model (`llama-3.3-70b-versatile`) against the Generator (`openai/gpt-oss-120b`), or any explicit `CHECKER_LLM_PROVIDER`, `CHECKER_MODEL`, and `CHECKER_API_KEY`.
+  - If you configure a second API key (e.g., `GEMINI_API_KEY` or `OPENAI_API_KEY` alongside `DEEPSEEK_API_KEY` or `GROQ_API_KEY`), the Checker automatically uses that separate AI provider.
+  - If only `DEEPSEEK_API_KEY` is configured, the Checker automatically uses **`deepseek-reasoner`** against the Generator (`deepseek-chat`). If only `GROQ_API_KEY`/`GRAQ_API_KEY` is configured, it uses `llama-3.3-70b-versatile` against `openai/gpt-oss-120b`. You can also override `CHECKER_LLM_PROVIDER`, `CHECKER_MODEL`, and `CHECKER_API_KEY`.
 - **60-Simulation Benchmark:** `sims_per_alpha_benchmark: 60` allocates a default benchmark budget of 60 simulations per target passing alpha (up to `400` max daily cap).
 
 ---

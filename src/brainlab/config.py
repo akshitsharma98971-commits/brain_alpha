@@ -35,6 +35,11 @@ class GroqSettings(BaseModel):
     model: str = Field(default="openai/gpt-oss-120b", min_length=1)
 
 
+class DeepSeekSettings(BaseModel):
+    api_key: SecretStr
+    model: str = Field(default="deepseek-chat", min_length=1)
+
+
 def _truthy(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
@@ -43,8 +48,7 @@ def _read_env(env_file: Path | None) -> dict[str, str]:
     """Merge .env values with process environ without mutating os.environ."""
     path = env_file or Path.cwd() / ".env"
     file_vals = {k: str(v) for k, v in dotenv_values(path).items() if v is not None}
-    merged = {**file_vals, **environ}
-    return merged
+    return {**file_vals, **environ}
 
 
 def load_settings(env_file: Path | None = None) -> Settings:
@@ -110,16 +114,33 @@ def load_groq_settings(env_file: Path | None = None) -> GroqSettings:
     )
 
 
-def load_llm_provider(env_file: Path | None = None) -> Literal["openai", "gemini", "groq"]:
+def load_deepseek_settings(env_file: Path | None = None) -> DeepSeekSettings:
+    """Load a DeepSeek API key from env or .env."""
+    env = _read_env(env_file)
+    api_key = env.get("DEEPSEEK_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("DEEPSEEK_API_KEY must be set in the local .env file or environment.")
+    return DeepSeekSettings(
+        api_key=SecretStr(api_key),
+        model=env.get("DEEPSEEK_MODEL", "deepseek-chat").strip(),
+    )
+
+
+ProviderName = Literal["openai", "gemini", "groq", "deepseek"]
+
+
+def load_llm_provider(env_file: Path | None = None) -> ProviderName:
     """Select a provider explicitly or infer from configured API keys."""
     env = _read_env(env_file)
     configured = env.get("LLM_PROVIDER", "").strip().lower()
     if configured == "graq":
         configured = "groq"
-    if configured in {"openai", "gemini", "groq"}:
+    if configured in {"openai", "gemini", "groq", "deepseek"}:
         return configured  # type: ignore[return-value]
     if configured:
-        raise ValueError("LLM_PROVIDER must be 'groq', 'gemini', or 'openai'.")
+        raise ValueError("LLM_PROVIDER must be 'deepseek', 'groq', 'gemini', or 'openai'.")
+    if env.get("DEEPSEEK_API_KEY", "").strip():
+        return "deepseek"
     if (env.get("GROQ_API_KEY") or env.get("GRAQ_API_KEY") or "").strip():
         return "groq"
     if env.get("GEMINI_API_KEY", "").strip():
@@ -127,22 +148,25 @@ def load_llm_provider(env_file: Path | None = None) -> Literal["openai", "gemini
     return "openai"
 
 
-def load_checker_provider(env_file: Path | None = None) -> Literal["openai", "gemini", "groq"]:
+def load_checker_provider(env_file: Path | None = None) -> ProviderName:
     """Select the independent Checker AI provider (prefers a second configured API)."""
     env = _read_env(env_file)
     configured = env.get("CHECKER_LLM_PROVIDER", "").strip().lower()
     if configured == "graq":
         configured = "groq"
-    if configured in {"openai", "gemini", "groq"}:
+    if configured in {"openai", "gemini", "groq", "deepseek"}:
         return configured  # type: ignore[return-value]
     if configured:
-        raise ValueError("CHECKER_LLM_PROVIDER must be 'groq', 'gemini', or 'openai'.")
+        raise ValueError("CHECKER_LLM_PROVIDER must be 'deepseek', 'groq', 'gemini', or 'openai'.")
 
     primary = load_llm_provider(env_file)
+    has_deepseek = bool(env.get("DEEPSEEK_API_KEY", "").strip())
     has_groq = bool((env.get("GROQ_API_KEY") or env.get("GRAQ_API_KEY") or "").strip())
     has_gemini = bool(env.get("GEMINI_API_KEY", "").strip())
     has_openai = bool(env.get("OPENAI_API_KEY", "").strip())
 
+    if primary != "deepseek" and has_deepseek:
+        return "deepseek"
     if primary != "gemini" and has_gemini:
         return "gemini"
     if primary != "openai" and has_openai:
@@ -152,22 +176,24 @@ def load_checker_provider(env_file: Path | None = None) -> Literal["openai", "ge
     return primary
 
 
-def load_checker_model(
-    provider: Literal["openai", "gemini", "groq"], env_file: Path | None = None
-) -> str | None:
+def load_checker_model(provider: ProviderName, env_file: Path | None = None) -> str | None:
     """Return an explicit CHECKER_MODEL or an independent second model when sharing a provider."""
     env = _read_env(env_file)
     explicit = env.get("CHECKER_MODEL", "").strip()
     if explicit:
         return explicit
     primary = load_llm_provider(env_file)
-    if provider == primary and provider == "groq":
-        gen_model = load_groq_settings(env_file).model
-        return (
-            "openai/gpt-oss-120b"
-            if gen_model != "openai/gpt-oss-120b"
-            else "llama-3.3-70b-versatile"
-        )
+    if provider == primary:
+        if provider == "deepseek":
+            gen_model = load_deepseek_settings(env_file).model
+            return "deepseek-chat" if gen_model != "deepseek-chat" else "deepseek-reasoner"
+        if provider == "groq":
+            gen_model = load_groq_settings(env_file).model
+            return (
+                "openai/gpt-oss-120b"
+                if gen_model != "openai/gpt-oss-120b"
+                else "llama-3.3-70b-versatile"
+            )
     return None
 
 

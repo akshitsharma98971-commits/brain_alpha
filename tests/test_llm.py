@@ -8,6 +8,9 @@ from brainlab.config import (
     GeminiSettings,
     GroqSettings,
     OpenAISettings,
+    load_checker_model,
+    load_checker_provider,
+    load_deepseek_settings,
     load_gemini_settings,
     load_groq_settings,
     load_llm_provider,
@@ -15,6 +18,8 @@ from brainlab.config import (
 )
 from brainlab.llm import (
     AlphaIdea,
+    DeepSeekAdapter,
+    DeepSeekAdapterError,
     GeminiAdapter,
     GeminiAdapterError,
     GroqAdapter,
@@ -468,3 +473,58 @@ def test_groq_adapter_retries_413_with_reduced_max_tokens():
     assert idea.fields == ["fund_quality"]
     assert captured_tokens == [1400, 900]
     assert sleeps == [2.0]
+
+
+def test_deepseek_config_dual_ai_and_adapter(tmp_path, monkeypatch):
+    for var in (
+        "LLM_PROVIDER",
+        "CHECKER_LLM_PROVIDER",
+        "CHECKER_MODEL",
+        "DEEPSEEK_API_KEY",
+        "DEEPSEEK_MODEL",
+        "GROQ_API_KEY",
+        "GRAQ_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("DEEPSEEK_API_KEY=sk-test-ds\n", encoding="utf-8")
+
+    assert load_llm_provider(env_file) == "deepseek"
+    ds_cfg = load_deepseek_settings(env_file)
+    assert ds_cfg.api_key.get_secret_value() == "sk-test-ds"
+    assert ds_cfg.model == "deepseek-chat"
+    assert load_checker_provider(env_file) == "deepseek"
+    assert load_checker_model("deepseek", env_file) == "deepseek-reasoner"
+
+    session = requests.Session()
+    ok = requests.Response()
+    ok.status_code = 200
+    ok._content = json.dumps({"choices": [{"message": {"content": json.dumps(_idea())}}]}).encode()
+    captured = {}
+
+    def post(url, **kwargs):
+        captured["url"] = url
+        captured.update(kwargs)
+        return ok
+
+    session.post = post
+    adapter = DeepSeekAdapter(ds_cfg, session=session, sleep_fn=lambda _: None)
+    idea = adapter.generate_idea(_context())
+    assert idea.fields == ["fund_quality"]
+    assert captured["url"] == "https://api.deepseek.com/chat/completions"
+    assert captured["json"]["response_format"] == {"type": "json_object"}
+    assert "JSON" in captured["json"]["messages"][0]["content"]
+
+    err = requests.Response()
+    err.status_code = 401
+    err._content = json.dumps(
+        {"error": {"type": "authentication_error", "code": "invalid_api_key", "message": "secret"}}
+    ).encode()
+    session.post = lambda *args, **kwargs: err
+    with pytest.raises(DeepSeekAdapterError) as caught:
+        adapter.generate_idea(_context())
+    assert "invalid_api_key" in str(caught.value)
+    assert "secret" not in str(caught.value)

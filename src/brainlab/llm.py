@@ -11,11 +11,12 @@ from typing import Any, Literal
 import requests
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from brainlab.config import GeminiSettings, GroqSettings, OpenAISettings
+from brainlab.config import DeepSeekSettings, GeminiSettings, GroqSettings, OpenAISettings
 
 OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
 GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
+DEEPSEEK_CHAT_COMPLETIONS_URL = "https://api.deepseek.com/chat/completions"
 
 _IDEA_PROPERTIES: dict[str, Any] = {
     "hypothesis": {"type": "string"},
@@ -244,6 +245,10 @@ class GeminiAdapterError(RuntimeError):
 
 class GroqAdapterError(RuntimeError):
     """Safe, user-facing Groq adapter error without response-body secrets."""
+
+
+class DeepSeekAdapterError(RuntimeError):
+    """Safe, user-facing DeepSeek adapter error without response-body secrets."""
 
 
 def _safe_provider_error_code(response: requests.Response) -> tuple[str | None, str | None]:
@@ -862,6 +867,209 @@ class GroqAdapter:
         called = set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", refined.expression))
         if called - allowed_operators:
             raise GroqAdapterError(
+                "The model returned operator names outside the supplied catalog."
+            )
+        return refined
+
+
+class DeepSeekAdapter:
+    """DeepSeek Chat/Reasoner adapter with JSON object output & schema guidance."""
+
+    def __init__(
+        self,
+        settings: DeepSeekSettings,
+        *,
+        session: requests.Session | None = None,
+        timeout_seconds: float = 120.0,
+        max_retries: int = 3,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.settings = settings
+        self.session = session or requests.Session()
+        self.timeout_seconds = timeout_seconds
+        self.max_retries = max_retries
+        self.sleep_fn = sleep_fn
+
+    def _post_chat_completions(
+        self,
+        *,
+        instructions: str,
+        user_input: str,
+        schema: dict[str, Any],
+        max_tokens: int = 4096,
+    ) -> str:
+        headers = {
+            "Authorization": f"Bearer {self.settings.api_key.get_secret_value()}",
+            "Content-Type": "application/json",
+        }
+        sys_content = (
+            instructions
+            + "\n\nRespond ONLY with valid JSON strictly matching this JSON schema:\n"
+            + json.dumps(schema, ensure_ascii=False)
+        )
+        request_body: dict[str, Any] = {
+            "model": self.settings.model,
+            "messages": [
+                {"role": "system", "content": sys_content},
+                {"role": "user", "content": user_input},
+            ],
+            "max_tokens": max_tokens,
+            "response_format": {"type": "json_object"},
+        }
+        if "reasoner" not in self.settings.model.lower():
+            request_body["temperature"] = 0.3
+
+        response: requests.Response | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = self.session.post(
+                    DEEPSEEK_CHAT_COMPLETIONS_URL,
+                    headers=headers,
+                    json=request_body,
+                    timeout=self.timeout_seconds,
+                )
+            except requests.RequestException as exc:
+                if attempt < self.max_retries:
+                    self.sleep_fn(float(2**attempt))
+                    continue
+                raise DeepSeekAdapterError(
+                    "DeepSeek request failed; check network and timeout settings."
+                ) from exc
+
+            if response.status_code in {429, 500, 502, 503, 504} and attempt < self.max_retries:
+                retry_after = response.headers.get("Retry-After")
+                try:
+                    wait = (
+                        max(1.0, min(float(retry_after), 60.0))
+                        if retry_after
+                        else float(2**attempt)
+                    )
+                except ValueError:
+                    wait = float(2**attempt)
+                self.sleep_fn(wait)
+                continue
+            break
+
+        assert response is not None
+        if not 200 <= response.status_code < 300:
+            error_type, error_code = _safe_provider_error_code(response)
+            details = ", ".join(
+                f"{label}={value}"
+                for label, value in (("type", error_type), ("code", error_code))
+                if value
+            )
+            suffix = f" ({details})" if details else ""
+            if response.status_code in (401, 403):
+                guidance = "Check that DEEPSEEK_API_KEY is active and valid."
+            elif response.status_code == 402:
+                guidance = "DeepSeek reports insufficient balance; check account billing."
+            elif response.status_code == 429:
+                guidance = "DeepSeek rate limit reached; wait briefly and retry."
+            elif response.status_code == 404:
+                guidance = "Check that DEEPSEEK_MODEL is valid (e.g. deepseek-chat)."
+            else:
+                guidance = "Check the DeepSeek model name and request settings."
+            raise DeepSeekAdapterError(
+                f"DeepSeek request failed with HTTP {response.status_code}{suffix}. {guidance} "
+                "Response text was omitted."
+            )
+        try:
+            return _extract_chat_completion_text(response.json())
+        except (ValueError, TypeError) as exc:
+            raise DeepSeekAdapterError(
+                "DeepSeek returned a response that did not match the idea schema."
+            ) from exc
+
+    def generate_idea(self, context: SanitizedResearchContext) -> AlphaIdea:
+        _check_context_has_catalog(context, DeepSeekAdapterError)
+        output_text = self._post_chat_completions(
+            instructions=SYSTEM_INSTRUCTIONS,
+            user_input=json.dumps(
+                context.model_dump(mode="json", by_alias=True), ensure_ascii=False
+            ),
+            schema=OUTPUT_SCHEMA,
+            max_tokens=2048,
+        )
+        try:
+            idea = AlphaIdea.model_validate_json(output_text)
+        except (ValueError, ValidationError, TypeError) as exc:
+            raise DeepSeekAdapterError(
+                "DeepSeek returned a response that did not match the idea schema."
+            ) from exc
+        return _validate_candidate_against_context(idea, context, DeepSeekAdapterError)
+
+    def generate_ideas(self, context: SanitizedResearchContext, count: int = 5) -> list[AlphaIdea]:
+        _check_context_has_catalog(context, DeepSeekAdapterError)
+        target = max(1, min(count, 10))
+        prompt = (
+            f"Generate {target} distinct, orthogonal alpha hypotheses in the JSON 'ideas' array. "
+            "Each idea MUST use different primary fields (no shared core field) "
+            "and test a genuinely distinct economic mechanism."
+        )
+        output_text = self._post_chat_completions(
+            instructions=SYSTEM_INSTRUCTIONS + "\n\n" + prompt,
+            user_input=json.dumps(
+                context.model_dump(mode="json", by_alias=True), ensure_ascii=False
+            ),
+            schema=BATCH_OUTPUT_SCHEMA,
+            max_tokens=min(8192, 1000 * target),
+        )
+        try:
+            batch = IdeaBatch.model_validate_json(output_text)
+        except (ValueError, ValidationError, TypeError) as exc:
+            raise DeepSeekAdapterError(
+                "DeepSeek returned a batch response that did not match the idea schema."
+            ) from exc
+        validated: list[AlphaIdea] = []
+        for idea in batch.ideas:
+            try:
+                validated.append(
+                    _validate_candidate_against_context(idea, context, DeepSeekAdapterError)
+                )
+            except DeepSeekAdapterError:
+                continue
+        if not validated:
+            raise DeepSeekAdapterError("DeepSeek batch returned no valid catalog-grounded ideas.")
+        return validated
+
+    def refine_idea(
+        self,
+        context: SanitizedResearchContext,
+        idea: AlphaIdea,
+        diagnosis_summary: str,
+    ) -> AlphaIdea:
+        _check_context_has_catalog(context, DeepSeekAdapterError)
+        payload = {
+            "previous_idea": idea.model_dump(mode="json", by_alias=True),
+            "diagnosis": diagnosis_summary,
+            "context": context.model_dump(mode="json", by_alias=True),
+        }
+        instructions = (
+            SYSTEM_INSTRUCTIONS
+            + "\n\nDIAGNOSTIC REFINEMENT MODE: Apply ONLY the single justified change requested "
+            "in diagnosis. Do NOT change unrelated fields or do a parameter sweep."
+        )
+        output_text = self._post_chat_completions(
+            instructions=instructions,
+            user_input=json.dumps(payload, ensure_ascii=False),
+            schema=OUTPUT_SCHEMA,
+            max_tokens=2048,
+        )
+        try:
+            refined = AlphaIdea.model_validate_json(output_text)
+        except (ValueError, ValidationError, TypeError) as exc:
+            raise DeepSeekAdapterError(
+                "DeepSeek refinement did not match the idea schema."
+            ) from exc
+        allowed_ids = {f.field_id for f in context.catalog_fields}
+        if set(refined.fields) - allowed_ids:
+            raise DeepSeekAdapterError(
+                "The model returned field IDs outside the supplied catalog slice."
+            )
+        allowed_operators = {op.name for op in context.operator_catalog}
+        called = set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", refined.expression))
+        if called - allowed_operators:
+            raise DeepSeekAdapterError(
                 "The model returned operator names outside the supplied catalog."
             )
         return refined

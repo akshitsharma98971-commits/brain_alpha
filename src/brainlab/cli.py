@@ -27,6 +27,7 @@ from brainlab.config import (
     load_checker_api_key,
     load_checker_model,
     load_checker_provider,
+    load_deepseek_settings,
     load_gemini_settings,
     load_groq_settings,
     load_llm_provider,
@@ -36,6 +37,8 @@ from brainlab.config import (
 from brainlab.github_sync import GitHubSyncError, sync_results_to_github
 from brainlab.ledger import DEFAULT_TRIAL_DB, TrialLedger
 from brainlab.llm import (
+    DeepSeekAdapter,
+    DeepSeekAdapterError,
     GeminiAdapter,
     GeminiAdapterError,
     GroqAdapter,
@@ -61,8 +64,10 @@ app.add_typer(catalog_app, name="catalog")
 app.add_typer(llm_app, name="llm")
 
 
-def _idea_adapter() -> OpenAIAdapter | GeminiAdapter | GroqAdapter:
+def _idea_adapter() -> OpenAIAdapter | GeminiAdapter | GroqAdapter | DeepSeekAdapter:
     provider = load_llm_provider()
+    if provider == "deepseek":
+        return DeepSeekAdapter(load_deepseek_settings())
     if provider == "groq":
         return GroqAdapter(load_groq_settings())
     if provider == "gemini":
@@ -70,10 +75,22 @@ def _idea_adapter() -> OpenAIAdapter | GeminiAdapter | GroqAdapter:
     return OpenAIAdapter(load_openai_settings())
 
 
-def _checker_adapter() -> OpenAIAdapter | GeminiAdapter | GroqAdapter:
+def _checker_adapter() -> OpenAIAdapter | GeminiAdapter | GroqAdapter | DeepSeekAdapter:
     provider = load_checker_provider()
     override_model = load_checker_model(provider)
     override_key = load_checker_api_key()
+    if provider == "deepseek":
+        if override_key is not None:
+            from brainlab.config import DeepSeekSettings
+
+            cfg_d = DeepSeekSettings(
+                api_key=override_key, model=override_model or "deepseek-reasoner"
+            )
+        else:
+            cfg_d = load_deepseek_settings()
+            if override_model:
+                cfg_d = cfg_d.model_copy(update={"model": override_model})
+        return DeepSeekAdapter(cfg_d)
     if provider == "groq":
         if override_key is not None:
             from brainlab.config import GroqSettings
@@ -299,6 +316,7 @@ def llm_generate(
         OpenAIAdapterError,
         GeminiAdapterError,
         GroqAdapterError,
+        DeepSeekAdapterError,
     ) as exc:
         raise typer.BadParameter(str(exc)) from exc
     output_file.parent.mkdir(parents=True, exist_ok=True)
@@ -560,6 +578,7 @@ def research(
         OpenAIAdapterError,
         GeminiAdapterError,
         GroqAdapterError,
+        DeepSeekAdapterError,
         ValueError,
         OSError,
         requests.RequestException,
