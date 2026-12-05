@@ -1,4 +1,4 @@
-"""Static candidate checks and gate evaluation with stable reason codes."""
+"""Static candidate checks (syntax, type, unit hygiene) and full gate evaluation."""
 
 from __future__ import annotations
 
@@ -12,6 +12,49 @@ import yaml
 from brainlab.llm import AlphaIdea, SanitizedResearchContext
 
 DEFAULT_THRESHOLDS = Path(__file__).resolve().parents[2] / "config" / "thresholds.yaml"
+
+_VECTOR_REDUCER_OPS = (
+    "vec_avg",
+    "vec_sum",
+    "vec_max",
+    "vec_min",
+    "vec_stddev",
+    "vec_count",
+    "vec_ir",
+    "vec_norm",
+    "vec_percentage",
+    "vec_choose",
+    "vec_powersum",
+)
+_GROUP_OPS = {
+    "group_neutralize",
+    "group_rank",
+    "group_zscore",
+    "group_mean",
+    "group_median",
+    "group_scale",
+    "group_normalize",
+    "group_backfill",
+}
+_STANDARD_GROUPS = {"market", "sector", "industry", "subindustry", "country", "exchange"}
+_UNITLESS_PREFIXES = (
+    "rank(",
+    "zscore(",
+    "group_rank(",
+    "group_zscore(",
+    "ts_zscore(",
+    "ts_rank(",
+    "scale(",
+    "quantile(",
+    "winsorize(",
+    "normalize(",
+    "sigmoid(",
+    "tanh(",
+    "sign(",
+    "s_log_1p(",
+    "ts_corr(",
+    "ts_returns(",
+)
 
 
 @dataclass(frozen=True)
@@ -64,6 +107,18 @@ def _nesting_depth(expression: str) -> int:
     return maximum
 
 
+def _balanced_parentheses(expression: str) -> bool:
+    depth = 0
+    for ch in expression:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
 def _call_names(expression: str) -> list[str]:
     return re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", expression)
 
@@ -85,12 +140,76 @@ def _field_ids_in_expression(expression: str, field_ids: set[str]) -> set[str]:
     }
 
 
+def _split_top_level_args(arg_str: str) -> list[str]:
+    args: list[str] = []
+    depth = 0
+    current: list[str] = []
+    for ch in arg_str:
+        if ch == "(":
+            depth += 1
+            current.append(ch)
+        elif ch == ")":
+            depth -= 1
+            current.append(ch)
+        elif ch == "," and depth == 0:
+            args.append("".join(current).strip())
+            current = []
+        else:
+            current.append(ch)
+    tail = "".join(current).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def _iter_function_calls(expression: str) -> list[tuple[str, list[str]]]:
+    calls: list[tuple[str, list[str]]] = []
+    for match in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", expression):
+        name = match.group(1)
+        start = match.end()
+        depth = 1
+        pos = start
+        while pos < len(expression) and depth > 0:
+            if expression[pos] == "(":
+                depth += 1
+            elif expression[pos] == ")":
+                depth -= 1
+            pos += 1
+        if depth == 0:
+            arg_str = expression[start : pos - 1]
+            calls.append((name, _split_top_level_args(arg_str)))
+    return calls
+
+
+def _is_bare_or_vec_field(arg: str, field_ids: set[str]) -> str | None:
+    stripped = arg.strip()
+    if stripped in field_ids:
+        return stripped
+    m = re.fullmatch(r"vec_[a-z0-9_]+\(\s*([A-Za-z0-9_]+)\s*\)", stripped)
+    if m and m.group(1) in field_ids:
+        return m.group(1)
+    return None
+
+
+def _is_unitless_expr(arg: str) -> bool:
+    stripped = arg.strip().lower()
+    if stripped.startswith(_UNITLESS_PREFIXES):
+        return True
+    try:
+        float(stripped)
+        return True
+    except ValueError:
+        return False
+
+
 def validate_idea(
     idea: AlphaIdea,
     context: SanitizedResearchContext,
     thresholds: dict[str, Any],
+    *,
+    ignore_used_fields: bool = False,
 ) -> ValidationResult:
-    """Validate expression structure against only the supplied live catalogs."""
+    """Validate expression structure, types, and unit safety against live catalogs."""
     issues: list[ValidationIssue] = []
     expression = idea.expression
     field_by_id = {field.field_id: field for field in context.catalog_fields}
@@ -102,6 +221,11 @@ def validate_idea(
     nesting = _nesting_depth(expression)
     windows = _time_series_windows(expression)
     listed_fields = set(idea.fields)
+
+    if not _balanced_parentheses(expression):
+        issues.append(
+            ValidationIssue("UNBALANCED_PARENTHESES", "Expression has unbalanced parentheses.")
+        )
 
     unknown_fields = listed_fields - allowed_field_ids
     if unknown_fields:
@@ -131,13 +255,90 @@ def validate_idea(
                 "UNKNOWN_OPERATOR", "Expression calls an operator absent from the catalog."
             )
         )
-    reused = listed_fields & set(context.used_field_ids)
-    if reused:
-        issues.append(
-            ValidationIssue(
-                "DUPLICATE_FIELD_FAMILY", "Candidate reuses a field marked as already used."
+    if not ignore_used_fields:
+        reused = listed_fields & set(context.used_field_ids)
+        if reused:
+            issues.append(
+                ValidationIssue(
+                    "DUPLICATE_FIELD_FAMILY", "Candidate reuses a field marked as already used."
+                )
             )
-        )
+
+    # Data-type checks: VECTOR vs MATRIX vs GROUP
+    vec_calls = _iter_function_calls(expression)
+    vec_wrapped_fields: set[str] = set()
+    for op_name, args in vec_calls:
+        if op_name.startswith("vec_"):
+            for arg in args:
+                fid = _field_ids_in_expression(arg, allowed_field_ids)
+                vec_wrapped_fields.update(fid)
+                for f in fid:
+                    ftype = field_by_id[f].data_type.upper()
+                    if ftype == "MATRIX":
+                        issues.append(
+                            ValidationIssue(
+                                "VECTOR_OP_ON_MATRIX",
+                                f"Vector operator '{op_name}' cannot wrap MATRIX field '{f}'.",
+                            )
+                        )
+        elif op_name in _GROUP_OPS and len(args) >= 2:
+            group_arg = args[-1].split("=")[-1].strip()
+            # Skip keyword args like constantCheck=False if passed after group
+            positional = [a for a in args if "=" not in a]
+            if len(positional) >= 2:
+                group_arg = (
+                    positional[1].strip()
+                    if op_name != "group_mean"
+                    else positional[2].strip()
+                    if len(positional) >= 3
+                    else positional[1].strip()
+                )
+                group_fields = _field_ids_in_expression(group_arg, allowed_field_ids)
+                valid_group_field = any(
+                    field_by_id[f].data_type.upper() == "GROUP" for f in group_fields
+                )
+                valid_group_expr = (
+                    group_arg.lower() in _STANDARD_GROUPS
+                    or group_arg.startswith(("bucket(", "densify(", "group_cartesian_product("))
+                    or valid_group_field
+                )
+                if not valid_group_expr:
+                    issues.append(
+                        ValidationIssue(
+                            "INVALID_GROUP_ARG",
+                            f"Group operator '{op_name}' has invalid group argument '{group_arg}'.",
+                        )
+                    )
+        elif op_name in {"add", "subtract"}:
+            positional = [a for a in args if "=" not in a]
+            if len(positional) >= 2:
+                raw_fields = [_is_bare_or_vec_field(a, allowed_field_ids) for a in positional]
+                distinct_raw = {f for f in raw_fields if f is not None}
+                if len(distinct_raw) >= 2 and not all(_is_unitless_expr(a) for a in positional):
+                    issues.append(
+                        ValidationIssue(
+                            "UNNORMALIZED_BINARY_OP",
+                            f"'{op_name}' combines distinct raw fields without rank()/zscore(); "
+                            "wrap operands first to avoid Incompatible unit errors.",
+                        )
+                    )
+
+    for fid in used_fields:
+        ftype = field_by_id[fid].data_type.upper()
+        if ftype == "VECTOR":
+            # Ensure every occurrence of fid is inside a vec_* call
+            stripped_vec = re.sub(
+                r"\b(?:" + "|".join(_VECTOR_REDUCER_OPS) + r")\s*\([^()]*\)",
+                "",
+                expression,
+            )
+            if _field_ids_in_expression(stripped_vec, {fid}):
+                issues.append(
+                    ValidationIssue(
+                        "VECTOR_NEEDS_REDUCER",
+                        f"VECTOR field '{fid}' must be reduced with vec_avg() or vec_sum().",
+                    )
+                )
 
     search_thresholds = thresholds["search"]
     global_gates = search_thresholds["global"]
@@ -215,19 +416,128 @@ def validate_idea(
     )
 
 
+def auto_repair_idea(
+    idea: AlphaIdea,
+    context: SanitizedResearchContext,
+    thresholds: dict[str, Any],
+    *,
+    ignore_used_fields: bool = False,
+) -> AlphaIdea | None:
+    """Repair mechanical FastExpr type, unit, or group-arg slips before simulation."""
+    field_by_id = {f.field_id: f for f in context.catalog_fields}
+    allowed_ops = {op.name for op in context.operator_catalog}
+    expr = idea.expression
+
+    # 1. Simplify redundant rank(zscore(x)) -> rank(x) to save operator budget.
+    expr = re.sub(r"\brank\s*\(\s*zscore\s*\(([^()]+)\)\s*\)", r"rank(\1)", expr)
+
+    # 2. Remove vec_* wrappers erroneously applied to MATRIX fields.
+    for fid, field in field_by_id.items():
+        if field.data_type.upper() == "MATRIX":
+            expr = re.sub(
+                rf"\bvec_[a-z0-9_]+\(\s*({re.escape(fid)})\s*\)",
+                r"\1",
+                expr,
+            )
+
+    # 2. Wrap bare VECTOR fields in vec_avg(...) when not already inside a vec_* reducer.
+    if "vec_avg" in allowed_ops:
+        for fid, field in field_by_id.items():
+            if field.data_type.upper() == "VECTOR":
+                pattern = (
+                    rf"(?<!vec_avg\()(?<!vec_sum\()(?<!vec_max\()(?<!vec_min\()"
+                    rf"(?<!vec_stddev\()(?<!vec_count\()(?<!vec_ir\()(?<!vec_norm\()"
+                    rf"(?<![A-Za-z0-9_]){re.escape(fid)}(?![A-Za-z0-9_])"
+                )
+                expr = re.sub(pattern, f"vec_avg({fid})", expr)
+
+    # 3. Normalize raw fields inside add/subtract if rank is available.
+    if "rank" in allowed_ops:
+        for op_name in ("add", "subtract"):
+            for name, args in _iter_function_calls(expr):
+                if name != op_name or len(args) < 2:
+                    continue
+                positional = [a for a in args if "=" not in a]
+                if len(positional) < 2:
+                    continue
+                new_args = []
+                changed = False
+                for arg in args:
+                    if "=" not in arg:
+                        raw_fid = _is_bare_or_vec_field(arg, set(field_by_id))
+                        if raw_fid is not None and not _is_unitless_expr(arg):
+                            new_args.append(f"rank({arg.strip()})")
+                            changed = True
+                            continue
+                    new_args.append(arg)
+                if changed:
+                    old_call = f"{op_name}({', '.join(args)})"
+                    new_call = f"{op_name}({', '.join(new_args)})"
+                    if old_call in expr:
+                        expr = expr.replace(old_call, new_call, 1)
+
+    # 4. Fix invalid group arguments in group_* operators to 'subindustry'.
+    for op_name, args in _iter_function_calls(expr):
+        if op_name in _GROUP_OPS and len(args) >= 2:
+            positional = [a for a in args if "=" not in a]
+            g_idx = 2 if (op_name == "group_mean" and len(positional) >= 3) else 1
+            if g_idx < len(positional):
+                g_arg = positional[g_idx].strip()
+                g_fields = _field_ids_in_expression(g_arg, set(field_by_id))
+                valid_gf = any(field_by_id[f].data_type.upper() == "GROUP" for f in g_fields)
+                valid = (
+                    g_arg.lower() in _STANDARD_GROUPS
+                    or g_arg.startswith(("bucket(", "densify(", "group_cartesian_product("))
+                    or valid_gf
+                )
+                if not valid:
+                    old_call = f"{op_name}({', '.join(args)})"
+                    repaired_args = list(args)
+                    pos_seen = 0
+                    for idx, item in enumerate(repaired_args):
+                        if "=" not in item:
+                            if pos_seen == g_idx:
+                                repaired_args[idx] = "subindustry"
+                                break
+                            pos_seen += 1
+                    new_call = f"{op_name}({', '.join(repaired_args)})"
+                    if old_call in expr:
+                        expr = expr.replace(old_call, new_call, 1)
+
+    used_fields = sorted(_field_ids_in_expression(expr, set(field_by_id)))
+    if not used_fields or len(used_fields) > 4:
+        return None
+    data = idea.model_dump(by_alias=True)
+    data["expression"] = expr
+    data["fields"] = used_fields
+    try:
+        repaired = AlphaIdea.model_validate(data)
+    except Exception:
+        return None
+    if validate_idea(repaired, context, thresholds, ignore_used_fields=ignore_used_fields).passed:
+        return repaired
+    return None
+
+
 def evaluate_gates(
     metrics: dict[str, float | None],
     category: str,
     thresholds: dict[str, Any],
     *,
     platform_checks: dict[str, bool | None] | None = None,
+    family_trial_count: int = 0,
 ) -> list[GateResult]:
     """Apply user-configured numeric gates without filling missing metrics by estimation."""
     category_key = category.lower()
     search_thresholds = thresholds["search"]
-    category_gates = search_thresholds.get(category_key, {})
+    category_gates = search_thresholds.get(category_key) or search_thresholds["regular"]
     global_gates = search_thresholds["global"]
+    robustness = search_thresholds.get("robustness", {})
     checks: list[GateResult] = []
+
+    mt_count = int(robustness.get("multiple_testing_trial_count", 10))
+    mt_premium = float(robustness.get("multiple_testing_sharpe_premium", 0.15))
+    sharpe_premium = mt_premium if family_trial_count >= mt_count else 0.0
 
     def compare(
         code: str,
@@ -240,7 +550,9 @@ def evaluate_gates(
     ) -> None:
         actual = metrics.get(metric)
         if actual is None:
-            checks.append(GateResult(code, None, None, threshold, f"{message}: N/A from API."))
+            checks.append(
+                GateResult(code, None, None, threshold, f"{message}: N/A from API.", hard_gate)
+            )
             return
         if relation == "min":
             passed = actual >= threshold
@@ -251,7 +563,13 @@ def evaluate_gates(
         checks.append(GateResult(code, passed, actual, threshold, message, hard_gate))
 
     if category_key == "powerpool":
-        compare("SHARPE", "sharpe", float(category_gates["sharpe_min"]), "min", "PowerPool Sharpe")
+        compare(
+            "SHARPE",
+            "sharpe",
+            round(float(category_gates["sharpe_min"]) + sharpe_premium, 4),
+            "min",
+            "PowerPool Sharpe",
+        )
         compare(
             "SELF_CORRELATION",
             "self_correlation",
@@ -260,7 +578,13 @@ def evaluate_gates(
             "PowerPool self-correlation",
         )
     else:
-        compare("SHARPE", "sharpe", float(category_gates["sharpe_min"]), "min", "Sharpe")
+        compare(
+            "SHARPE",
+            "sharpe",
+            round(float(category_gates["sharpe_min"]) + sharpe_premium, 4),
+            "min",
+            "Sharpe",
+        )
         compare("FITNESS", "fitness", float(category_gates["fitness_min"]), "min", "Fitness")
         compare(
             "SELF_CORRELATION",
@@ -312,6 +636,34 @@ def evaluate_gates(
         "max",
         "Maximum single-year PnL share",
     )
+
+    sharpe_val = metrics.get("sharpe")
+    sub_sharpe = metrics.get("sub_universe_sharpe")
+    ratio_min = float(global_gates.get("sub_universe_sharpe_ratio_min", 0.70))
+    platform_sub_check = (platform_checks or {}).get("sub_universe_sharpe_check")
+    if sharpe_val is not None and sharpe_val > 0 and sub_sharpe is not None:
+        ratio = round(sub_sharpe / sharpe_val, 4)
+        checks.append(
+            GateResult(
+                "SUB_UNIVERSE_SHARPE_RATIO",
+                ratio >= ratio_min,
+                ratio,
+                ratio_min,
+                "Sub-universe Sharpe / full Sharpe ratio",
+                hard_gate=(platform_sub_check is None),
+            )
+        )
+
+    if metrics.get("recent_sharpe") is not None:
+        compare(
+            "RECENT_PERIOD_SHARPE",
+            "recent_sharpe",
+            float(robustness.get("is_half_sharpe_min", 1.2)),
+            "min",
+            "Recent-period Sharpe",
+            hard_gate=False,
+        )
+
     for code, metric_name in (
         ("SUB_UNIVERSE_SHARPE", "sub_universe_sharpe_check"),
         ("IS_LADDER", "is_ladder_check"),
@@ -325,6 +677,7 @@ def evaluate_gates(
                     "EXEMPT",
                     None,
                     f"{category_key.title()} is exempt from IS Ladder Sharpe.",
+                    hard_gate=False,
                 )
             )
             continue

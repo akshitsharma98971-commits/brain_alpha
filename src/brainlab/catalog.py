@@ -494,7 +494,7 @@ class CatalogStore:
             self._ensure_schema(connection)
             rows = connection.execute(
                 """
-                SELECT name, category, description
+                SELECT name, category, description, raw_json
                 FROM operators
                 WHERE name LIKE ? OR category LIKE ? OR description LIKE ?
                 ORDER BY name
@@ -502,6 +502,82 @@ class CatalogStore:
                 """,
                 (pattern, pattern, pattern, limit),
             )
+            results: list[dict[str, Any]] = []
+            for row in rows:
+                item: dict[str, Any] = {
+                    "name": row["name"],
+                    "category": row["category"],
+                    "description": row["description"],
+                }
+                try:
+                    raw = json.loads(row["raw_json"]) if row["raw_json"] else {}
+                except ValueError:
+                    raw = {}
+                if isinstance(raw, dict):
+                    definition = raw.get("definition")
+                    if isinstance(definition, str) and definition.strip():
+                        item["definition"] = definition.strip()
+                    scope = raw.get("scope")
+                    if isinstance(scope, list) and scope:
+                        item["scope"] = [str(s) for s in scope]
+                results.append(item)
+            return results
+
+    def dataset_categories(self, *, min_coverage: float = 0.70) -> list[dict[str, Any]]:
+        """Summarize available datasets and well-covered fields per dataset category."""
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            rows = connection.execute(
+                """
+                SELECT
+                    COALESCE(
+                        NULLIF(d.category, ''), NULLIF(f.category, ''), 'Uncategorized'
+                    ) AS dataset_category,
+                    COUNT(DISTINCT d.id) AS dataset_count,
+                    COUNT(f.id) AS total_fields,
+                    SUM(
+                        CASE WHEN f.coverage IS NOT NULL AND f.coverage >= ?
+                        AND f.data_type IN ('MATRIX', 'VECTOR') THEN 1 ELSE 0 END
+                    ) AS usable_fields,
+                    SUM(
+                        CASE WHEN f.underused = 1 AND f.coverage IS NOT NULL
+                        AND f.coverage >= ? THEN 1 ELSE 0 END
+                    ) AS underused_usable_fields
+                FROM datasets d
+                LEFT JOIN fields f ON f.dataset_id = d.id
+                GROUP BY dataset_category
+                ORDER BY usable_fields DESC, dataset_category ASC
+                """,
+                (min_coverage, min_coverage),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def search_fields_by_category(
+        self,
+        dataset_category: str,
+        *,
+        min_coverage: float = 0.70,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Return usable fields in a dataset category, preferring underused & high coverage."""
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            rows = connection.execute(
+                """
+                SELECT f.id, f.dataset_id, COALESCE(NULLIF(d.category, ''), f.category) AS category,
+                       f.subcategory, f.data_type, f.coverage, f.description, f.usage_count,
+                       f.low_coverage, f.underused
+                FROM fields f
+                LEFT JOIN datasets d ON f.dataset_id = d.id
+                WHERE LOWER(COALESCE(NULLIF(d.category, ''), f.category)) = LOWER(?)
+                  AND f.data_type IN ('MATRIX', 'VECTOR')
+                  AND f.coverage IS NOT NULL
+                  AND f.coverage >= ?
+                ORDER BY f.underused DESC, f.coverage DESC, f.id ASC
+                LIMIT ?
+                """,
+                (dataset_category, min_coverage, limit),
+            ).fetchall()
             return [dict(row) for row in rows]
 
     def build_llm_context(

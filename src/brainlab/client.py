@@ -1,11 +1,13 @@
-"""Small requests client with polite pacing, bounded retries, and redacted logging."""
+"""Thread-safe requests client with fast polite pacing, retries, and cookie persistence."""
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
 import random
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -37,30 +39,41 @@ class BrainClient:
         self._random = random_fn
         self._authenticated = False
         self._last_request = 0.0
-        if self.cookie_path is not None and len(self.session.cookies) == 0:
-            if _load_cookies(self.session, self.cookie_path, base_url=self.settings.base_url):
-                self._authenticated = True
+        self._pace_lock = threading.Lock()
+        self._auth_lock = threading.Lock()
+        if len(self.session.cookies) == 0:
+            if settings.session_cookies_b64_or_json is not None:
+                if _load_cookies_from_secret(
+                    self.session,
+                    settings.session_cookies_b64_or_json.get_secret_value(),
+                    base_url=self.settings.base_url,
+                ):
+                    self._authenticated = True
+            if not self._authenticated and self.cookie_path is not None:
+                if _load_cookies(self.session, self.cookie_path, base_url=self.settings.base_url):
+                    self._authenticated = True
 
     def login(self) -> None:
-        if len(self.session.cookies) > 0:
-            self._pace()
-            check = self.session.get(
-                f"{self.settings.base_url}/authentication",
-                timeout=self.settings.timeout_seconds,
-            )
-            if check.status_code == 200:
-                self._authenticated = True
-                return
-            self.session.cookies.clear()
+        with self._auth_lock:
+            if len(self.session.cookies) > 0:
+                self._pace()
+                check = self.session.get(
+                    f"{self.settings.base_url}/authentication",
+                    timeout=self.settings.timeout_seconds,
+                )
+                if check.status_code == 200:
+                    self._authenticated = True
+                    return
+                self.session.cookies.clear()
 
-        self._pace()
-        authenticate(self.session, self.settings)
-        self._authenticated = True
-        if self.cookie_path is not None:
-            _save_cookies(self.session, self.cookie_path, base_url=self.settings.base_url)
+            self._pace()
+            authenticate(self.session, self.settings)
+            self._authenticated = True
+            if self.cookie_path is not None:
+                _save_cookies(self.session, self.cookie_path, base_url=self.settings.base_url)
 
     def request(self, method: str, path_or_url: str, **kwargs: object) -> requests.Response:
-        """Make a GET/POST/etc call with retries; callers own endpoint selection."""
+        """Make a thread-safe GET/POST/etc call with retries; callers own endpoint selection."""
         if not self._authenticated:
             self.login()
         parsed = urlsplit(path_or_url)
@@ -88,16 +101,15 @@ class BrainClient:
                 raise
             logger.debug("BRAIN %s %s -> %s", method.upper(), _safe_url(url), response.status_code)
             if response.status_code == 401 and attempt == 0:
-                self._authenticated = False
-                self.session.cookies.clear()
+                with self._auth_lock:
+                    self._authenticated = False
+                    self.session.cookies.clear()
                 self.login()
                 continue
             if response.status_code == 429 and attempt < self.settings.max_retries:
                 delay = _retry_delay(response.headers.get("Retry-After"), attempt, self._random)
                 self._sleep(delay)
                 continue
-            # Retrying a POST after a server error can create a duplicate simulation.
-            # Retry only safe reads for 5xx responses; 429 remains server-directed.
             if response.status_code >= 500 and safe_read and attempt < self.settings.max_retries:
                 self._sleep(_retry_delay(None, attempt, self._random))
                 continue
@@ -106,10 +118,21 @@ class BrainClient:
         raise RuntimeError("BRAIN request retries exhausted.")
 
     def _pace(self) -> None:
-        elapsed = time.monotonic() - self._last_request
-        if self._last_request:
-            self._sleep(max(0.0, 2.0 + self._random() * 3.0 - elapsed))
-        self._last_request = time.monotonic()
+        interval = self.settings.request_interval_seconds
+        wait = 0.0
+        with self._pace_lock:
+            now = time.monotonic()
+            if self._last_request and interval > 0:
+                target = self._last_request + interval + self._random() * min(0.15, interval * 0.5)
+                if target > now:
+                    wait = target - now
+                    self._last_request = target
+                else:
+                    self._last_request = now
+            else:
+                self._last_request = now
+        if wait > 0:
+            self._sleep(wait)
 
 
 def _retry_delay(value: str | None, attempt: int, random_fn: Callable[[], float]) -> float:
@@ -131,14 +154,7 @@ def _safe_url(url: str) -> str:
     return f"{parts.scheme}://{host}{parts.path}"
 
 
-def _load_cookies(session: requests.Session, path: Path, *, base_url: str) -> bool:
-    """Load locally cached session cookies for the configured host, ignoring corrupt files."""
-    if not path.is_file():
-        return False
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
+def _apply_cookie_payload(session: requests.Session, payload: object, *, base_url: str) -> bool:
     if not isinstance(payload, dict) or payload.get("base_url") != base_url:
         return False
     cookies = payload.get("cookies")
@@ -166,6 +182,36 @@ def _load_cookies(session: requests.Session, path: Path, *, base_url: str) -> bo
     return loaded
 
 
+def _load_cookies_from_secret(session: requests.Session, raw_value: str, *, base_url: str) -> bool:
+    text = raw_value.strip()
+    if not text:
+        return False
+    payload: object = None
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            return False
+    else:
+        try:
+            decoded = base64.b64decode(text.encode("ascii"), validate=True).decode("utf-8")
+            payload = json.loads(decoded)
+        except (ValueError, UnicodeDecodeError):
+            return False
+    return _apply_cookie_payload(session, payload, base_url=base_url)
+
+
+def _load_cookies(session: requests.Session, path: Path, *, base_url: str) -> bool:
+    """Load locally cached session cookies for the configured host, ignoring corrupt files."""
+    if not path.is_file():
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return _apply_cookie_payload(session, payload, base_url=base_url)
+
+
 def _save_cookies(session: requests.Session, path: Path, *, base_url: str) -> None:
     """Persist session cookies inside an ignored local file with owner-only permissions."""
     entries = [
@@ -186,3 +232,16 @@ def _save_cookies(session: requests.Session, path: Path, *, base_url: str) -> No
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump({"base_url": base_url, "cookies": entries}, handle)
+
+
+def export_cookies_base64(path: Path = DEFAULT_COOKIE_PATH) -> str:
+    """Encode cached session cookies as base64 for GitHub Actions secret storage."""
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"No cached session cookies found at {path}. Run 'brainlab auth' first."
+        )
+    raw = path.read_text(encoding="utf-8")
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or not payload.get("cookies"):
+        raise ValueError(f"Cookie file {path} contains no session cookies.")
+    return base64.b64encode(raw.encode("utf-8")).decode("ascii")

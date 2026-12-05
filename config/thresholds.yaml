@@ -1,20 +1,22 @@
 catalog:
   min_field_coverage: 0.70 # Flag fields below 70 percent catalog coverage.
 audit:
-  production_correlation_limit: 0.60 # Flag existing alphas at or above production correlation 0.60.
+  production_correlation_limit: 0.65 # Flag existing alphas at or above production correlation 0.65.
 search:
-  session_budget: 20 # Default maximum full simulations in one research session.
-  daily_simulation_cap: 40 # Hard maximum full simulations in one local calendar day.
-  max_simulations_per_hypothesis: 3 # Hard maximum full simulations for one hypothesis.
-  max_concurrent_simulations: 2 # Hard maximum simulations in flight; this client runs sequentially.
-  max_ideas_per_theme: 3 # Maximum ideas generated for one theme in one session.
-  max_finalists: 3 # Stop when this many candidates pass all configured gates.
-  consecutive_kills_before_theme_switch: 5 # Stop a theme after this many consecutive kills.
+  sims_per_alpha_benchmark: 60 # Benchmark simulation budget per target passing alpha.
+  session_budget: 60 # Default maximum full simulations in one research session (CLI allows up to 400).
+  daily_simulation_cap: 400 # Hard maximum full simulations in one local calendar day.
+  max_simulations_per_hypothesis: 6 # Max iterations (baseline + iterative Checker AI refinements) for one hypothesis.
+  max_concurrent_simulations: 8 # Maximum concurrent simulation slots / workers.
+  max_batch_size: 10 # Maximum alpha payloads per BRAIN multi-simulation batch.
+  max_ideas_per_theme: 3 # Default ideas generated per theme in dry-run/offline mode.
+  max_finalists: 3 # Target passing candidates per run before stopping.
+  consecutive_kills_before_theme_switch: 4 # Rotate pyramid gap after this many consecutive kills.
   powerpool:
     max_operators: 8 # Maximum operators in a PowerPool expression.
     max_fields: 3 # Maximum fields in a PowerPool expression.
     sharpe_min: 1.0 # Minimum in-sample Sharpe for PowerPool.
-    self_correlation_max: 0.50 # Maximum self-correlation for PowerPool.
+    self_correlation_max: 0.50 # Maximum self-correlation for PowerPool (no Prod Corr check).
     quota_weeks_1_2_per_day: 4 # Planning limit per day in submission weeks 1 and 2.
     quota_weeks_3_4_per_day: 2 # Planning limit per day in submission weeks 3 and 4.
     quota_weeks_5_6_per_day: 1 # Planning limit per day in submission weeks 5 and 6.
@@ -24,22 +26,22 @@ search:
     sharpe_min: 1.58 # Minimum in-sample Sharpe for Atom.
     fitness_min: 1.0 # Minimum fitness for Atom.
     self_correlation_max: 0.70 # Maximum self-correlation for Atom.
-    production_correlation_max: 0.60 # Maximum production correlation for Atom.
+    production_correlation_max: 0.65 # Maximum production correlation for Atom (< 0.65).
     platform_production_correlation_cap: 0.70 # Platform hard production-correlation cap.
   regular:
     sharpe_min: 1.58 # Minimum in-sample Sharpe for Regular.
     fitness_min: 1.0 # Minimum fitness for Regular.
     self_correlation_max: 0.70 # Maximum self-correlation for Regular.
-    production_correlation_max: 0.60 # Maximum production correlation for Regular.
+    production_correlation_max: 0.65 # Maximum production correlation for Regular (< 0.65).
     platform_production_correlation_cap: 0.70 # Platform hard production-correlation cap.
   global:
-    turnover_target_max: 0.25 # Turnover target must be below this value.
-    turnover_hard_cap: 0.30 # Hard turnover ceiling; candidate must be strictly below.
+    turnover_target_max: 0.25 # Turnover target must be below 25%.
+    turnover_hard_cap: 0.30 # Hard turnover ceiling; candidate must be strictly below 30%.
     turnover_min: 0.01 # Minimum turnover to avoid degenerate low-trading candidates.
-    decay_max: 5 # Maximum default decay.
+    decay_max: 5 # Maximum default decay (absolute cap 10 only if required by a theme).
     themed_decay_max: 10 # Maximum decay only when an active theme requires it.
-    margin_min_bps: 12 # Hard minimum margin in basis points.
-    margin_green_bps: 15 # Margin at or above this value is green.
+    margin_min_bps: 5.0 # Hard minimum margin in basis points (> 4-5 bps minimum).
+    margin_green_bps: 8.0 # Margin at or above this value is green.
     sub_universe_sharpe_ratio_min: 0.70 # Minimum sub-universe Sharpe as a fraction of full-universe Sharpe.
     max_operators: 8 # Maximum operators in any expression.
     max_fields: 4 # Maximum fields in any expression.

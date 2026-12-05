@@ -102,6 +102,14 @@ def authenticate(
             f"BRAIN authentication failed with HTTP {response.status_code}; response body omitted."
         )
 
+    if settings.non_interactive:
+        raise AuthenticationError(
+            "BRAIN requested a Persona biometric verification check, which cannot be completed "
+            "in non-interactive/CI mode. Run 'brainlab auth' locally once, then export the "
+            "session cookies via 'brainlab auth export-cookies --base64' into your "
+            "BRAIN_SESSION_COOKIES GitHub Actions secret."
+        )
+
     opened = open_browser_fn(verification_url)
     if not opened:
         raise AuthenticationError(

@@ -6,8 +6,10 @@ from pydantic import SecretStr, ValidationError
 
 from brainlab.config import (
     GeminiSettings,
+    GroqSettings,
     OpenAISettings,
     load_gemini_settings,
+    load_groq_settings,
     load_llm_provider,
     load_openai_settings,
 )
@@ -15,6 +17,8 @@ from brainlab.llm import (
     AlphaIdea,
     GeminiAdapter,
     GeminiAdapterError,
+    GroqAdapter,
+    GroqAdapterError,
     OpenAIAdapter,
     OpenAIAdapterError,
     SanitizedResearchContext,
@@ -353,3 +357,114 @@ def test_openai_settings_require_key(tmp_path, monkeypatch):
     env_file.write_text("OPENAI_API_KEY=\n", encoding="utf-8")
     with pytest.raises(ValueError, match="OPENAI_API_KEY"):
         load_openai_settings(env_file)
+
+
+def test_load_groq_settings_supports_graq_alias_and_provider_detection(tmp_path, monkeypatch):
+    for var in (
+        "LLM_PROVIDER",
+        "GROQ_API_KEY",
+        "GRAQ_API_KEY",
+        "GROQ_MODEL",
+        "GRAQ_MODEL",
+        "GEMINI_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "GRAQ_API_KEY=test-groq-key\nGRAQ_MODEL=llama-3.3-70b-versatile\n",
+        encoding="utf-8",
+    )
+
+    assert load_llm_provider(env_file) == "groq"
+    settings = load_groq_settings(env_file)
+    assert settings.api_key.get_secret_value() == "test-groq-key"
+    assert settings.model == "llama-3.3-70b-versatile"
+
+    monkeypatch.setenv("LLM_PROVIDER", "graq")
+    assert load_llm_provider(env_file) == "groq"
+
+
+def test_groq_adapter_generates_single_and_batch_ideas_with_json_fallback():
+    settings = GroqSettings(api_key=SecretStr("test-groq-key"))
+    session = requests.Session()
+
+    bad_schema = requests.Response()
+    bad_schema.status_code = 400
+    bad_schema._content = b'{"error":{"type":"invalid_request_error","code":"invalid_schema"}}'
+
+    single_ok = requests.Response()
+    single_ok.status_code = 200
+    single_ok._content = json.dumps(
+        {"choices": [{"message": {"content": json.dumps(_idea())}}]}
+    ).encode()
+
+    batch_ok = requests.Response()
+    batch_ok.status_code = 200
+    batch_ok._content = json.dumps(
+        {"choices": [{"message": {"content": json.dumps({"ideas": [_idea()]})}}]}
+    ).encode()
+
+    responses = [bad_schema, single_ok, batch_ok]
+    captured = []
+
+    def post(url, **kwargs):
+        captured.append((url, kwargs))
+        return responses.pop(0)
+
+    session.post = post
+    adapter = GroqAdapter(settings, session=session, sleep_fn=lambda _: None)
+
+    idea = adapter.generate_idea(_context())
+    assert idea.fields == ["fund_quality"]
+    assert captured[0][0].endswith("/openai/v1/chat/completions")
+    assert captured[0][1]["json"]["response_format"]["type"] == "json_schema"
+    assert captured[1][1]["json"]["response_format"]["type"] == "json_object"
+
+    batch = adapter.generate_ideas(_context(), count=2)
+    assert len(batch) == 1
+    assert batch[0].expression == "rank(fund_quality)"
+
+
+def test_groq_adapter_redacts_provider_error_text():
+    settings = GroqSettings(api_key=SecretStr("test-groq-key"))
+    session = requests.Session()
+    err = requests.Response()
+    err.status_code = 401
+    err._content = json.dumps(
+        {"error": {"type": "authentication_error", "code": "invalid_api_key", "message": "secret"}}
+    ).encode()
+    session.post = lambda *args, **kwargs: err
+
+    with pytest.raises(GroqAdapterError) as caught:
+        GroqAdapter(settings, session=session, sleep_fn=lambda _: None).generate_idea(_context())
+
+    assert "invalid_api_key" in str(caught.value)
+    assert "secret" not in str(caught.value)
+
+
+def test_groq_adapter_retries_413_with_reduced_max_tokens():
+    settings = GroqSettings(api_key=SecretStr("test-groq-key"))
+    session = requests.Session()
+    too_large = requests.Response()
+    too_large.status_code = 413
+    too_large.headers["Retry-After"] = "2"
+    too_large._content = b'{"error":{"type":"tokens","code":"rate_limit_exceeded"}}'
+
+    ok = requests.Response()
+    ok.status_code = 200
+    ok._content = json.dumps({"choices": [{"message": {"content": json.dumps(_idea())}}]}).encode()
+
+    responses = [too_large, ok]
+    captured_tokens = []
+    sleeps = []
+
+    def post(url, **kwargs):
+        captured_tokens.append(kwargs["json"]["max_completion_tokens"])
+        return responses.pop(0)
+
+    session.post = post
+    idea = GroqAdapter(settings, session=session, sleep_fn=sleeps.append).generate_idea(_context())
+
+    assert idea.fields == ["fund_quality"]
+    assert captured_tokens == [1400, 900]
+    assert sleeps == [2.0]

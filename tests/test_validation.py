@@ -87,9 +87,9 @@ def test_gate_evaluator_uses_strict_corr_and_soft_turnover_target():
             "sharpe": 1.6,
             "fitness": 1.1,
             "turnover": 0.29,
-            "margin": 15,
+            "margin": 5.5,
             "self_correlation": 0.5,
-            "production_correlation": 0.60,
+            "production_correlation": 0.65,
         },
         "Regular",
         load_thresholds(),
@@ -104,4 +104,5 @@ def test_gate_evaluator_uses_strict_corr_and_soft_turnover_target():
     assert by_code["TURNOVER_TARGET"].passed is False
     assert by_code["TURNOVER_TARGET"].hard_gate is False
     assert by_code["TURNOVER_CAP"].passed is True
+    assert by_code["MARGIN"].passed is True
     assert by_code["PRODUCTION_CORRELATION"].passed is False

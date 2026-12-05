@@ -1,0 +1,201 @@
+name: BRAIN Alpha Research (GitHub Runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Workflow mode"
+        type: choice
+        default: research
+        options:
+          - research
+          - catalog-sync
+          - audit
+          - recover
+      theme:
+        description: "Research theme (leave blank if auto_gap=true)"
+        type: string
+        default: ""
+      auto_gap:
+        description: "Automatically pick & rotate top Pyramid Gaps"
+        type: boolean
+        default: true
+      category:
+        description: "Optional dataset category (e.g. Analyst, Fundamental, Option, Model)"
+        type: string
+        default: ""
+      region:
+        description: "BRAIN equity region"
+        type: choice
+        default: USA
+        options: [USA, GLB, EUR, ASI, CHN, KOR, TWN, AMR, IND, DEU, GBR]
+      universe:
+        description: "BRAIN universe (for catalog-sync)"
+        type: choice
+        default: TOP3000
+        options: [TOP3000, TOP1000, TOP500]
+      budget:
+        description: "Max simulations in this run (default 60/alpha benchmark, max 400)"
+        type: string
+        default: "60"
+      target_alphas:
+        description: "Target passing alphas per run (e.g. 1 to 3)"
+        type: string
+        default: "1"
+      batch_size:
+        description: "Multi-simulation batch size (1 to 10)"
+        type: string
+        default: "10"
+      concurrency:
+        description: "Concurrent workers (1 to 10)"
+        type: string
+        default: "6"
+      multi_sim:
+        description: "Use BRAIN multi-simulation array API"
+        type: boolean
+        default: true
+      multi_region:
+        description: "Run REGION_AGNOSTIC check on passing alphas"
+        type: boolean
+        default: false
+      stop_on_first_pass:
+        description: "Stop immediately on first passing candidate"
+        type: boolean
+        default: false
+      commit_results:
+        description: "Commit sanitized ledger & run summary back to GitHub"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  run-brainlab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      BRAIN_EMAIL: ${{ secrets.BRAIN_EMAIL }}
+      BRAIN_PASSWORD: ${{ secrets.BRAIN_PASSWORD }}
+      BRAIN_SESSION_COOKIES: ${{ secrets.BRAIN_SESSION_COOKIES }}
+      BRAIN_NON_INTERACTIVE: "1"
+      LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'groq' }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY || secrets.GRAQ_API_KEY }}
+      GROQ_MODEL: ${{ vars.GROQ_MODEL || 'openai/gpt-oss-120b' }}
+      CHECKER_LLM_PROVIDER: ${{ vars.CHECKER_LLM_PROVIDER || '' }}
+      CHECKER_API_KEY: ${{ secrets.CHECKER_API_KEY || '' }}
+      CHECKER_MODEL: ${{ vars.CHECKER_MODEL || '' }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash' }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_MODEL: ${{ vars.OPENAI_MODEL || 'gpt-6.2-sol' }}
+      REQUEST_INTERVAL_SECONDS: "0.25"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install brain-alpha-lab
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Restore cached SQLite catalog and trial ledger
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: brain-sqlite-${{ inputs.region }}-${{ inputs.universe }}-${{ github.run_id }}
+          restore-keys: |
+            brain-sqlite-${{ inputs.region }}-${{ inputs.universe }}-
+            brain-sqlite-
+
+      - name: Verify BRAIN authentication
+        run: brainlab auth
+
+      - name: Sync catalog if needed
+        run: |
+          if [ "${{ inputs.mode }}" = "catalog-sync" ] || [ ! -f data/catalog.sqlite3 ]; then
+            brainlab catalog sync --region "${{ inputs.region }}" --universe "${{ inputs.universe }}" --resume || \
+            brainlab catalog sync --region "${{ inputs.region }}" --universe "${{ inputs.universe }}"
+          fi
+          brainlab catalog stats
+
+      - name: Run 6-step research workflow
+        if: inputs.mode == 'research'
+        run: |
+          ARGS=(
+            --region "${{ inputs.region }}"
+            --budget "${{ inputs.budget }}"
+            --target-alphas "${{ inputs.target_alphas }}"
+            --batch-size "${{ inputs.batch_size }}"
+            --concurrency "${{ inputs.concurrency }}"
+          )
+          if [ -n "${{ inputs.theme }}" ]; then
+            ARGS+=(--theme "${{ inputs.theme }}")
+          fi
+          if [ "${{ inputs.auto_gap }}" = "true" ]; then
+            ARGS+=(--auto-gap)
+          fi
+          if [ -n "${{ inputs.category }}" ]; then
+            ARGS+=(--category "${{ inputs.category }}")
+          fi
+          if [ "${{ inputs.multi_sim }}" = "true" ]; then
+            ARGS+=(--multi-sim)
+          else
+            ARGS+=(--no-multi-sim)
+          fi
+          if [ "${{ inputs.multi_region }}" = "true" ]; then
+            ARGS+=(--multi-region)
+          fi
+          if [ "${{ inputs.stop_on_first_pass }}" = "true" ]; then
+            ARGS+=(--stop-on-first-pass)
+          else
+            ARGS+=(--no-stop-on-first-pass)
+          fi
+          brainlab research "${ARGS[@]}"
+
+      - name: Run portfolio audit
+        if: inputs.mode == 'audit'
+        run: brainlab audit --refresh
+
+      - name: Recover pending simulations
+        if: inputs.mode == 'recover'
+        run: brainlab recover
+
+      - name: Write GitHub Step Summary
+        if: always()
+        run: |
+          {
+            echo "# BRAIN Alpha Research Summary"
+            latest_run=$(ls -t reports/runs/run-*.md 2>/dev/null | head -n 1 || true)
+            if [ -n "$latest_run" ]; then
+              cat "$latest_run"
+            fi
+            if [ -f ledger/pyramid_coverage.md ]; then
+              echo ""
+              cat ledger/pyramid_coverage.md
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload sanitized reports and ledger artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: brain-research-${{ github.run_number }}
+          path: |
+            reports/
+            ledger/
+          if-no-files-found: ignore
+
+      - name: Commit sanitized ledger & run logs to GitHub
+        if: inputs.commit_results == true
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          brainlab github-sync -m "GitHub simulation run #${{ github.run_number }} [skip ci]" --no-push
+          git push origin HEAD

@@ -1,7 +1,8 @@
 .env
 .session/
 data/
-reports/
+reports/*
+!reports/runs/
 queue/
 .venv/
 __pycache__/
@@ -12,4 +13,3 @@ __pycache__/
 *.sqlite3
 *.db
 .DS_Store
-

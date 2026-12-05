@@ -8,4 +8,3 @@ def test_no_source_file_references_a_submit_endpoint():
     for path in source_files:
         source = path.read_text(encoding="utf-8").lower()
         assert not any(part.rstrip("\"' )]").endswith("/submit") for part in source.split()), path
-
