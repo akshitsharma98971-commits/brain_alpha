@@ -152,10 +152,14 @@ class BrainSimulator:
             daily_cap=daily_cap,
             hypothesis_cap=hypothesis_cap,
         )
+        settings = idea.settings.model_dump(by_alias=True)
+        settings.setdefault("visualization", False)
+        settings.setdefault("testPeriod", "P0Y0M0D")
+        settings.setdefault("maxTrade", "OFF")
         request_body = {
             "type": "REGULAR",
             "regular": idea.expression,
-            "settings": idea.settings.model_dump(by_alias=True),
+            "settings": settings,
         }
         try:
             response = self.client.request("POST", "/simulations", json=request_body)
@@ -192,7 +196,10 @@ class BrainSimulator:
             body = response.json() if response.content else {}
             if response.status_code in (200, 201, 204) and _is_complete(body):
                 return body
-            if response.status_code not in (202, 204, 429):
+            status = str(body.get("status", "")).lower() if isinstance(body, dict) else ""
+            if status in {"error", "failed", "failure"}:
+                raise SimulationError("BRAIN reported a simulation error; response body omitted.")
+            if response.status_code not in (200, 201, 202, 204, 429):
                 raise SimulationError(
                     f"Simulation polling failed with HTTP {response.status_code}; "
                     "response body omitted."
@@ -212,7 +219,9 @@ def _is_complete(payload: object) -> bool:
     if not isinstance(payload, dict):
         return False
     status = str(payload.get("status", "")).lower()
-    return status in {"complete", "completed", "done", "success", "succeeded"}
+    if status in {"complete", "completed", "done", "success", "succeeded"}:
+        return True
+    return _find_alpha_id(payload) is not None
 
 
 def _find_alpha_id(payload: object) -> str | None:

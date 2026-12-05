@@ -269,7 +269,7 @@ def llm_context(
 @app.command()
 def research(
     theme: Annotated[str, typer.Option("--theme", help="Economic effect to research")],
-    budget: Annotated[int | None, typer.Option("--budget", min=1, max=20)] = None,
+    budget: Annotated[int | None, typer.Option("--budget", min=1, max=40)] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
     offline: Annotated[
         bool,
@@ -303,6 +303,8 @@ def research(
             daily_cap=int(search["daily_simulation_cap"]),
             dry_run=dry_run or offline,
             offline=offline,
+            stop_on_first_pass=not (dry_run or offline),
+            progress_fn=typer.echo,
         )
     except (
         AuditError,
@@ -318,14 +320,10 @@ def research(
 
     report = Path("reports/candidates") / f"research-{session_id}.json"
     winner = next(
-        (
-            row
-            for row in candidates
-            if row["status"] in {"PASSING_CANDIDATE", "NEEDS_SETTINGS_DISCOVERY"}
-        ),
+        (row for row in candidates if row["status"] == "PASSING_CANDIDATE"),
         None,
     )
-    typer.echo(f"Examined {len(candidates)} ideas. Report: {report}")
+    typer.echo(f"Examined {len(candidates)} ideas. Log: {report}")
     if offline:
         valid_count = sum(row["status"] == "OFFLINE_DRAFT" for row in candidates)
         typer.echo(
@@ -333,20 +331,23 @@ def research(
             "simulations were made; static checks only. All remain UNSUBMITTED."
         )
         return
+    if dry_run:
+        valid_count = sum(row["status"] == "DRY_RUN_VALIDATED" for row in candidates)
+        typer.echo(f"Validated {valid_count} dry-run draft(s). No simulations were made.")
+        return
     if winner:
-        if winner["status"] == "PASSING_CANDIDATE":
-            typer.echo(
-                f"Best passing candidate: {winner.get('alpha_id')} | "
-                f"Sharpe={winner['metrics'].get('sharpe')} | UNSUBMITTED"
-            )
-        else:
-            typer.echo(
-                f"Best observed candidate: {winner.get('alpha_id')} | "
-                f"Sharpe={winner['metrics'].get('sharpe')} | "
-                "NEEDS_SETTINGS_DISCOVERY and robustness checks | UNSUBMITTED"
-            )
+        typer.echo(
+            f"PASSING CANDIDATE: {winner.get('alpha_id')} | "
+            f"Sharpe={winner['metrics'].get('sharpe')} | "
+            f"Fitness={winner['metrics'].get('fitness')} | "
+            f"Turnover={winner['metrics'].get('turnover')} | "
+            f"Card: reports/candidates/candidate-1-{session_id}.md | UNSUBMITTED"
+        )
     else:
-        typer.echo("No candidate passed every required gate. Nothing was submitted.")
+        typer.echo(
+            "No candidate passed every required gate within the simulation budget "
+            "(no candidate card was created)."
+        )
 
 
 if __name__ == "__main__":

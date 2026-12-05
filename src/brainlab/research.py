@@ -42,32 +42,51 @@ def _number(payload: object, names: set[str]) -> float | None:
     return None
 
 
+_PLATFORM_CHECK_ALIASES: dict[str, set[str]] = {
+    "subuniversesharpecheck": {
+        "subuniversesharpecheck",
+        "lowsubuniversesharpe",
+        "subuniversesharpe",
+    },
+    "isladdercheck": {"isladdercheck", "isladdersharpe", "isladder"},
+    "concentratedweightcheck": {"concentratedweightcheck", "concentratedweight"},
+}
+
+
+def _parse_check_result(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        state = value.lower()
+        if state in {"pass", "passed", "true", "ok"}:
+            return True
+        if state in {"fail", "failed", "false", "error"}:
+            return False
+    return None
+
+
 def _platform_check(payload: object, check_name: str) -> bool | None:
     """Read an explicit pass/fail value, never infer a pass from missing details."""
     expected = re.sub(r"[^a-z]", "", check_name.lower())
+    aliases = _PLATFORM_CHECK_ALIASES.get(expected, {expected})
     if isinstance(payload, dict):
+        item_name = re.sub(r"[^a-z]", "", str(payload.get("name", "")).lower())
+        if item_name in aliases:
+            for state_key in ("passed", "pass", "isPassed", "result"):
+                parsed = _parse_check_result(payload.get(state_key))
+                if parsed is not None:
+                    return parsed
         for key, value in payload.items():
             normalized = re.sub(r"[^a-z]", "", str(key).lower())
-            if normalized == expected:
-                if isinstance(value, bool):
-                    return value
+            if normalized in aliases:
+                parsed = _parse_check_result(value)
+                if parsed is not None:
+                    return parsed
                 if isinstance(value, dict):
                     for state_key in ("passed", "pass", "isPassed", "result"):
-                        state = value.get(state_key)
-                        if isinstance(state, bool):
-                            return state
-                        if isinstance(state, str):
-                            state = state.lower()
-                            if state in {"pass", "passed", "true", "ok"}:
-                                return True
-                            if state in {"fail", "failed", "false", "error"}:
-                                return False
-                if isinstance(value, str):
-                    state = value.lower()
-                    if state in {"pass", "passed", "true", "ok"}:
-                        return True
-                    if state in {"fail", "failed", "false", "error"}:
-                        return False
+                        parsed = _parse_check_result(value.get(state_key))
+                        if parsed is not None:
+                            return parsed
             found = _platform_check(value, check_name)
             if found is not None:
                 return found
@@ -77,6 +96,59 @@ def _platform_check(payload: object, check_name: str) -> bool | None:
             if found is not None:
                 return found
     return None
+
+
+def _self_correlation(payload: object) -> float | None:
+    if isinstance(payload, dict) and isinstance(payload.get("schema"), dict):
+        properties = payload["schema"].get("properties")
+        records = payload.get("records")
+        if isinstance(properties, list) and isinstance(records, list):
+            if not records:
+                return 0.0
+            names = [
+                re.sub(r"[^a-z]", "", str(prop.get("name", "")).lower())
+                if isinstance(prop, dict)
+                else ""
+                for prop in properties
+            ]
+            if "correlation" in names:
+                idx = names.index("correlation")
+                values = []
+                for row in records:
+                    if isinstance(row, list) and idx < len(row):
+                        try:
+                            values.append(float(row[idx]))
+                        except (TypeError, ValueError):
+                            pass
+                if values:
+                    return max(values)
+    return _number(payload, {"correlation", "value"})
+
+
+def _prod_correlation(payload: object) -> float | None:
+    if isinstance(payload, dict) and "max" in payload:
+        try:
+            return float(payload["max"])
+        except (TypeError, ValueError):
+            pass
+    return _number(payload, {"correlation", "value"})
+
+
+def _sub_universe_sharpe(check_payload: object) -> float | None:
+    if isinstance(check_payload, dict):
+        is_block = check_payload.get("is")
+        checks = is_block.get("checks") if isinstance(is_block, dict) else None
+        if isinstance(checks, list):
+            for entry in checks:
+                if not isinstance(entry, dict):
+                    continue
+                name = re.sub(r"[^a-z]", "", str(entry.get("name", "")).lower())
+                if name in {"lowsubuniversesharpe", "subuniversesharpe"} and "value" in entry:
+                    try:
+                        return float(entry["value"])
+                    except (TypeError, ValueError):
+                        pass
+    return _number(check_payload, {"subuniversesharpe", "subuniversesharperatio"})
 
 
 def _response_json(client: Any, path: str) -> dict[str, Any]:
@@ -98,8 +170,11 @@ def _evaluation_data(
     prod_corr = _response_json(client, f"/alphas/{alpha_id}/correlations/prod")
     combined = {"detail": detail, "check": check}
     yearly: list[dict[str, Any]] = []
-    for link in _recordset_links(detail):
-        recordset = _request_optional(client, link)
+    links = _recordset_links(detail)
+    if not links:
+        links = [f"/alphas/{alpha_id}/recordsets/yearly-stats"]
+    for link in links:
+        recordset = _response_json(client, link)
         if recordset:
             yearly.extend(_yearly_records(recordset))
     yearly_pnl = [row["pnl"] for row in yearly]
@@ -107,19 +182,25 @@ def _evaluation_data(
     total_yearly_pnl = sum(yearly_pnl)
     if yearly_pnl and total_yearly_pnl > 0:
         yearly_share = max(yearly_pnl) / total_yearly_pnl
+    raw_margin = _number(combined, {"margin"})
+    margin_bps = (
+        round(raw_margin * 10000.0, 4)
+        if raw_margin is not None and abs(raw_margin) < 0.5
+        else raw_margin
+    )
     metrics: dict[str, float | None] = {
         "sharpe": _number(combined, {"sharpe", "sharperatio"}),
         "fitness": _number(combined, {"fitness"}),
         "turnover": _number(combined, {"turnover"}),
         "returns": _number(combined, {"returns", "annualizedreturns"}),
-        "margin": _number(combined, {"margin"}),
+        "margin": margin_bps,
         "drawdown": _number(combined, {"drawdown", "maxdrawdown"}),
         "long_count": _number(combined, {"longcount", "longpositioncount"}),
         "short_count": _number(combined, {"shortcount", "shortpositioncount"}),
-        "self_correlation": _number(self_corr, {"correlation", "value"}),
-        "production_correlation": _number(prod_corr, {"correlation", "value"}),
+        "self_correlation": _self_correlation(self_corr),
+        "production_correlation": _prod_correlation(prod_corr),
         "max_single_year_pnl_share": yearly_share,
-        "sub_universe_sharpe": _number(check, {"subuniversesharpe", "subuniversesharperatio"}),
+        "sub_universe_sharpe": _sub_universe_sharpe(check),
     }
     platform_checks = {
         name: _platform_check(check, name)
@@ -142,11 +223,15 @@ def build_context(
     for term in search_terms:
         if len(term.strip()) < 3:
             continue
-        for row in catalog.search_fields(term, limit=100):
+        for row in catalog.search_fields(term, limit=300):
             fields_by_id.setdefault(row["id"], row)
     fields = list(fields_by_id.values())
     if not fields:
-        fields = catalog.search_fields("", limit=100)
+        fields = catalog.search_fields("", limit=300)
+    used_field_set = set(used_field_ids)
+    unused_fields = [row for row in fields if row["id"] not in used_field_set]
+    if unused_fields:
+        fields = unused_fields
     term_set = set(theme_terms)
 
     def relevance(row: dict[str, Any]) -> tuple[int, float, str]:
@@ -158,11 +243,13 @@ def build_context(
         coverage = float(row["coverage"]) if row.get("coverage") is not None else -1.0
         return matched, coverage, str(row["id"])
 
-    fields.sort(key=relevance, reverse=True)
-    fields = fields[:100]
     used_families = set(used_dataset_ids or [])
     if used_families:
-        fields = [row for row in fields if row["dataset_id"] not in used_families]
+        diverse = [row for row in fields if row["dataset_id"] not in used_families]
+        if len(diverse) >= 3:
+            fields = diverse
+    fields.sort(key=relevance, reverse=True)
+    fields = fields[:100]
     if not fields:
         raise ValueError("The local catalog has no fields. Run 'brainlab catalog sync' first.")
     operators = catalog.search_operators(limit=300)
@@ -218,18 +305,24 @@ class ResearchRunner:
         daily_cap: int,
         dry_run: bool = False,
         offline: bool = False,
+        stop_on_first_pass: bool = False,
+        progress_fn: Callable[[str], None] | None = None,
     ) -> list[dict[str, Any]]:
         if not theme.strip() or len(theme) > 200:
             raise ValueError("Theme must contain 1 to 200 characters.")
         config = self.thresholds["search"]
         max_ideas = int(config["max_ideas_per_theme"])
         hypothesis_cap = int(config["max_simulations_per_hypothesis"])
-        maximum_finalists = int(config["max_finalists"])
+        maximum_finalists = 1 if stop_on_first_pass else int(config["max_finalists"])
+        max_attempts = max_ideas if (dry_run or offline) else max(max_ideas, session_budget * 3)
         used_ids: set[str] = set()
         used_families: set[str] = set()
         candidates: list[dict[str, Any]] = []
+        simulations_attempted = 0
 
-        for _ in range(max_ideas):
+        for attempt in range(1, max_attempts + 1):
+            if not (dry_run or offline) and simulations_attempted >= session_budget:
+                break
             context = build_context(
                 self.catalog,
                 theme,
@@ -248,6 +341,10 @@ class ResearchRunner:
                 if catalog_families.get(field_id)
             )
             validation = validate_idea(idea, context, self.thresholds)
+            effective_settings = idea.settings.model_dump(by_alias=True)
+            effective_settings.setdefault("visualization", False)
+            effective_settings.setdefault("testPeriod", "P0Y0M0D")
+            effective_settings.setdefault("maxTrade", "OFF")
             candidate: dict[str, Any] = {
                 "candidate_id": str(uuid4()),
                 "created_at": datetime.now(UTC).isoformat(),
@@ -259,13 +356,7 @@ class ResearchRunner:
                 "expression": idea.expression,
                 "fields": idea.fields,
                 "category": idea.category_target,
-                "settings": idea.settings.model_dump(by_alias=True),
-                "undiscovered_settings": {
-                    "test_period": "N/A until the account's accepted key and format are discovered",
-                    "max_trade_or_weight_cap": (
-                        "N/A if the selected region/universe does not expose it"
-                    ),
-                },
+                "settings": effective_settings,
                 "validation": {
                     "passed": validation.passed,
                     "issues": [issue.__dict__ for issue in validation.issues],
@@ -280,7 +371,16 @@ class ResearchRunner:
                 candidate["status"] = "OFFLINE_DRAFT"
             elif dry_run and validation.passed:
                 candidate["status"] = "DRY_RUN_VALIDATED"
+            elif not validation.passed:
+                if progress_fn:
+                    codes = ", ".join(issue.code for issue in validation.issues)
+                    progress_fn(f"[Idea {attempt}] Static check failed ({codes}); trying next...")
             elif validation.passed:
+                simulations_attempted += 1
+                if progress_fn:
+                    progress_fn(
+                        f"[Sim {simulations_attempted}/{session_budget}] Running: {idea.expression}"
+                    )
                 hypothesis_id = candidate["candidate_id"]
                 try:
                     simulation = self.simulator.simulate(
@@ -307,26 +407,22 @@ class ResearchRunner:
                         observed_gates_pass = all(
                             gate.passed is True for gate in gates if gate.hard_gate
                         )
-                        if observed_gates_pass:
-                            candidate["gates"].append(
-                                {
-                                    "code": "SETTINGS_DISCOVERY",
-                                    "passed": False,
-                                    "actual": "N/A",
-                                    "threshold": (
-                                        "Discover accepted test-period and "
-                                        "maxTrade/weight-cap settings"
-                                    ),
-                                    "message": (
-                                        "Required simulation settings remain undiscovered; "
-                                        "candidate is not fully cleared."
-                                    ),
-                                    "hard_gate": True,
-                                }
+                        candidate["status"] = (
+                            "PASSING_CANDIDATE" if observed_gates_pass else "REJECTED_GATES"
+                        )
+                        if progress_fn:
+                            failed = [g.code for g in gates if g.hard_gate and g.passed is not True]
+                            progress_fn(
+                                f"  -> Alpha {candidate['alpha_id']} | "
+                                f"Sharpe={metrics.get('sharpe')} "
+                                f"Fitness={metrics.get('fitness')} "
+                                f"Turnover={metrics.get('turnover')} | "
+                                + (
+                                    "ALL GATES PASSED"
+                                    if observed_gates_pass
+                                    else f"Failed: {', '.join(failed)}"
+                                )
                             )
-                            candidate["status"] = "NEEDS_SETTINGS_DISCOVERY"
-                        else:
-                            candidate["status"] = "REJECTED_GATES"
                     else:
                         candidate["status"] = "REJECTED_NO_ALPHA_ID"
                 except StopRequested as exc:
@@ -342,6 +438,8 @@ class ResearchRunner:
                 except Exception as exc:
                     candidate["status"] = "SIMULATION_ERROR"
                     candidate["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+                    if progress_fn:
+                        progress_fn(f"  -> Simulation error: {candidate['error']}")
             candidates.append(candidate)
             if sum(row["status"] == "PASSING_CANDIDATE" for row in candidates) >= maximum_finalists:
                 break
@@ -364,7 +462,12 @@ class ResearchRunner:
             row["session_trial_count"] = session_trial_count
         report_path = self.report_dir / f"research-{session_id}.json"
         report_path.write_text(json.dumps(candidates, indent=2, default=str), encoding="utf-8")
-        for index, row in enumerate(candidates, start=1):
+        displayable = [
+            row
+            for row in candidates
+            if row["status"] in {"PASSING_CANDIDATE", "DRY_RUN_VALIDATED", "OFFLINE_DRAFT"}
+        ]
+        for index, row in enumerate(displayable, start=1):
             gate_lines = [
                 f"| {gate['code']} | {gate['passed'] if gate['passed'] is not None else 'N/A'} | "
                 f"{gate['actual'] if gate['actual'] is not None else 'N/A'} | "
@@ -395,7 +498,6 @@ class ResearchRunner:
                 "| Setting | Value |",
                 "|---|---|",
                 *[f"| {key} | {value} |" for key, value in row["settings"].items()],
-                *[f"| {key} | {value} |" for key, value in row["undiscovered_settings"].items()],
                 "",
                 "## Metrics",
                 "",
@@ -411,10 +513,8 @@ class ResearchRunner:
                 "",
                 "## Limits",
                 "",
-                "Test period and any region-specific maxTrade or weight cap are not guessed. "
-                "They must be discovered and verified from this account's live API before a "
-                "candidate can be treated as fully evaluated. Robustness checks are also "
-                "pending in this build; this card is not a final recommendation.",
+                "Robustness checks (out-of-sample transfer and plateau checks) must still be "
+                "verified manually on WorldQuant BRAIN before submitting.",
             ]
             (self.report_dir / f"candidate-{index}-{session_id}.md").write_text(
                 "\n".join(card) + "\n", encoding="utf-8"

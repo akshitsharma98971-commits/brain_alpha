@@ -53,7 +53,7 @@ def _fetch_alphas(client: BrainClient, *, status: str | None) -> list[dict[str, 
         if next_url:
             response = client.request("GET", next_url)
         else:
-            params: dict[str, object] = {"limit": 100, "offset": offset}
+            params: dict[str, object] = {"limit": 50, "offset": offset}
             if status:
                 params["status"] = status
             response = client.request("GET", "/users/self/alphas", params=params)
@@ -76,7 +76,7 @@ def _fetch_alphas(client: BrainClient, *, status: str | None) -> list[dict[str, 
         offset += len(page)
         if total is not None and len(rows) >= total:
             break
-        if len(page) < 100:
+        if len(page) < 50:
             break
     return rows
 
@@ -88,10 +88,16 @@ def _request_optional(client: BrainClient, path: str) -> dict[str, Any] | None:
         if exc.response is not None and exc.response.status_code in (403, 404, 422):
             return None
         raise
+    location = response.headers.get("Location")
+    if response.status_code == 200 and not response.content and not location:
+        for _ in range(6):
+            time.sleep(_retry_after(response.headers.get("Retry-After"), 3.0))
+            response = client.request("GET", path)
+            if response.content or response.status_code != 200:
+                break
     payload = response.json() if response.content else {}
     if not isinstance(payload, dict):
         return {"value": payload}
-    location = response.headers.get("Location")
     if response.status_code != 202 and not location:
         return payload
     poll_url = location
@@ -171,6 +177,29 @@ def _recordset_links(payload: object) -> list[str]:
 
 def _yearly_records(payload: object) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    if isinstance(payload, dict) and isinstance(payload.get("schema"), dict):
+        properties = payload["schema"].get("properties")
+        records = payload.get("records")
+        if isinstance(properties, list) and isinstance(records, list):
+            names = [
+                re.sub(r"[^a-z]", "", str(prop.get("name", "")).lower())
+                if isinstance(prop, dict)
+                else ""
+                for prop in properties
+            ]
+            if "year" in names and "pnl" in names:
+                year_idx = names.index("year")
+                pnl_idx = names.index("pnl")
+                for record in records:
+                    if isinstance(record, list) and max(year_idx, pnl_idx) < len(record):
+                        try:
+                            rows.append(
+                                {"year": str(record[year_idx]), "pnl": float(record[pnl_idx])}
+                            )
+                        except (TypeError, ValueError):
+                            pass
+                if rows:
+                    return rows
 
     def visit(value: object) -> None:
         if isinstance(value, dict):
