@@ -136,9 +136,30 @@ def build_context(
     used_dataset_ids: list[str] | None = None,
 ) -> SanitizedResearchContext:
     """Select field metadata locally; no raw values or credentials enter the LLM context."""
-    fields = catalog.search_fields(theme, limit=100)
-    if len(fields) < 4:
+    theme_terms = list(dict.fromkeys(re.findall(r"[a-z0-9]+", theme.casefold())))
+    search_terms = [theme, *theme_terms]
+    fields_by_id: dict[str, dict[str, Any]] = {}
+    for term in search_terms:
+        if len(term.strip()) < 3:
+            continue
+        for row in catalog.search_fields(term, limit=100):
+            fields_by_id.setdefault(row["id"], row)
+    fields = list(fields_by_id.values())
+    if not fields:
         fields = catalog.search_fields("", limit=100)
+    term_set = set(theme_terms)
+
+    def relevance(row: dict[str, Any]) -> tuple[int, float, str]:
+        text = " ".join(
+            str(row.get(key, ""))
+            for key in ("id", "dataset_id", "category", "subcategory", "description")
+        ).casefold().replace("_", " ")
+        matched = sum(term in set(re.findall(r"[a-z0-9]+", text)) for term in term_set)
+        coverage = float(row["coverage"]) if row.get("coverage") is not None else -1.0
+        return matched, coverage, str(row["id"])
+
+    fields.sort(key=relevance, reverse=True)
+    fields = fields[:100]
     used_families = set(used_dataset_ids or [])
     if used_families:
         fields = [row for row in fields if row["dataset_id"] not in used_families]
@@ -196,6 +217,7 @@ class ResearchRunner:
         session_budget: int,
         daily_cap: int,
         dry_run: bool = False,
+        offline: bool = False,
     ) -> list[dict[str, Any]]:
         if not theme.strip() or len(theme) > 200:
             raise ValueError("Theme must contain 1 to 200 characters.")
@@ -252,8 +274,11 @@ class ResearchRunner:
                 "gates": [],
                 "metrics": {},
                 "submission_status": "UNSUBMITTED",
+                "idea_source": "LOCAL_HEURISTIC" if offline else "MODEL_PROVIDER",
             }
-            if dry_run and validation.passed:
+            if offline and validation.passed:
+                candidate["status"] = "OFFLINE_DRAFT"
+            elif dry_run and validation.passed:
                 candidate["status"] = "DRY_RUN_VALIDATED"
             elif validation.passed:
                 hypothesis_id = candidate["candidate_id"]

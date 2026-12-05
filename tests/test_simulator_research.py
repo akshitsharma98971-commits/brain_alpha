@@ -145,7 +145,21 @@ class FakeCatalog:
         ]
 
     def search_operators(self, query="", *, limit):
-        return [{"name": "rank", "description": "Cross-sectional rank"}]
+        return [
+            {
+                "name": "rank",
+                "category": "Cross Sectional",
+                "description": "Cross-sectional rank",
+            }
+        ]
+
+
+def test_research_context_accepts_live_operator_category_metadata():
+    from brainlab.research import build_context
+
+    context = build_context(FakeCatalog(), "cash conversion quality", used_field_ids=[])
+
+    assert context.operator_catalog[0].category == "Cross Sectional"
 
 
 def test_research_dry_run_builds_candidate_cards_without_simulation(tmp_path):

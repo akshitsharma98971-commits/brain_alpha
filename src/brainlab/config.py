@@ -22,6 +22,11 @@ class OpenAISettings(BaseModel):
     reasoning_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
 
 
+class GeminiSettings(BaseModel):
+    api_key: SecretStr
+    model: str = Field(default="gemini-3.5-flash", min_length=1)
+
+
 def load_settings(env_file: Path | None = None) -> Settings:
     """Load BRAIN credentials from process env or a local .env file."""
     path = env_file or Path.cwd() / ".env"
@@ -53,3 +58,28 @@ def load_openai_settings(env_file: Path | None = None) -> OpenAISettings:
         model=environ.get("OPENAI_MODEL", "gpt-6.2-sol").strip(),
         reasoning_effort=environ.get("OPENAI_REASONING_EFFORT", "medium"),
     )
+
+
+def load_gemini_settings(env_file: Path | None = None) -> GeminiSettings:
+    """Load a Gemini API key from process env or a local .env file."""
+    path = env_file or Path.cwd() / ".env"
+    load_dotenv(path, override=False)
+    api_key = environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY must be set in the local .env file or environment.")
+    return GeminiSettings(
+        api_key=SecretStr(api_key),
+        model=environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip(),
+    )
+
+
+def load_llm_provider(env_file: Path | None = None) -> Literal["openai", "gemini"]:
+    """Select a provider explicitly or infer Gemini when only its key is configured."""
+    path = env_file or Path.cwd() / ".env"
+    load_dotenv(path, override=False)
+    configured = environ.get("LLM_PROVIDER", "").strip().lower()
+    if configured in {"openai", "gemini"}:
+        return configured  # type: ignore[return-value]
+    if configured:
+        raise ValueError("LLM_PROVIDER must be either 'openai' or 'gemini'.")
+    return "gemini" if environ.get("GEMINI_API_KEY", "").strip() else "openai"

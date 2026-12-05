@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from collections.abc import Callable
 from typing import Literal
 
 import requests
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from brainlab.config import OpenAISettings
+from brainlab.config import GeminiSettings, OpenAISettings
 
 OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
+GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
 OUTPUT_SCHEMA = {
     "type": "object",
@@ -121,6 +124,7 @@ class CatalogField(StrictModel):
 
 class CatalogOperator(StrictModel):
     name: str = Field(min_length=1)
+    category: str = ""
     description: str = ""
 
 
@@ -183,6 +187,28 @@ class OpenAIAdapterError(RuntimeError):
     """Safe, user-facing OpenAI adapter error without response-body secrets."""
 
 
+class GeminiAdapterError(RuntimeError):
+    """Safe, user-facing Gemini adapter error without response-body secrets."""
+
+
+def _safe_provider_error_code(response: requests.Response) -> tuple[str | None, str | None]:
+    """Expose only the documented machine-readable type/code, never provider text."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return None, None
+    if not isinstance(payload, dict) or not isinstance(payload.get("error"), dict):
+        return None, None
+    error = payload["error"]
+
+    def safe_label(value: object) -> str | None:
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", value):
+            return None
+        return value
+
+    return safe_label(error.get("type")), safe_label(error.get("code"))
+
+
 class OpenAIAdapter:
     def __init__(
         self,
@@ -235,9 +261,41 @@ class OpenAIAdapter:
             ) from exc
 
         if not 200 <= response.status_code < 300:
+            error_type, error_code = _safe_provider_error_code(response)
+            if response.status_code == 429:
+                details = ", ".join(
+                    f"{label}={value}"
+                    for label, value in (("type", error_type), ("code", error_code))
+                    if value
+                )
+                if error_code == "insufficient_quota":
+                    guidance = (
+                        "OpenAI reports insufficient quota. Check the API project's usage, "
+                        "billing, and spending limit."
+                    )
+                elif error_code == "rate_limit_exceeded" or error_type == "rate_limit_error":
+                    guidance = (
+                        "OpenAI reports a rate limit. Wait before retrying and check the "
+                        "project's rate limits."
+                    )
+                else:
+                    guidance = (
+                        "Check the API project's usage, billing, spending limit, and rate limits."
+                    )
+                suffix = f" ({details})" if details else ""
+                raise OpenAIAdapterError(
+                    f"OpenAI request failed with HTTP 429{suffix}. {guidance} "
+                    "Response text was omitted."
+                )
+            details = ", ".join(
+                f"{label}={value}"
+                for label, value in (("type", error_type), ("code", error_code))
+                if value
+            )
+            suffix = f" ({details})" if details else ""
             raise OpenAIAdapterError(
-                f"OpenAI request failed with HTTP {response.status_code}; "
-                "response body was omitted."
+                f"OpenAI request failed with HTTP {response.status_code}{suffix}; "
+                "response text was omitted."
             )
         try:
             response_data = response.json()
@@ -262,6 +320,164 @@ class OpenAIAdapter:
         if unknown_operators:
             raise OpenAIAdapterError("OpenAI returned operator names outside the supplied catalog.")
         return idea
+
+
+class GeminiAdapter:
+    """Single-idea Gemini adapter with the same strict schema and local checks."""
+
+    def __init__(
+        self,
+        settings: GeminiSettings,
+        *,
+        session: requests.Session | None = None,
+        timeout_seconds: float = 90.0,
+        max_retries: int = 2,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.settings = settings
+        self.session = session or requests.Session()
+        self.timeout_seconds = timeout_seconds
+        self.max_retries = max_retries
+        self.sleep_fn = sleep_fn
+
+    def generate_idea(self, context: SanitizedResearchContext) -> AlphaIdea:
+        _check_context_has_catalog(context, GeminiAdapterError)
+        request_body = {
+            "model": self.settings.model,
+            "input": (
+                SYSTEM_INSTRUCTIONS
+                + "\n\nSanitized research context:\n"
+                + json.dumps(context.model_dump(mode="json", by_alias=True), ensure_ascii=False)
+            ),
+            "response_format": {
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": OUTPUT_SCHEMA,
+            },
+            "store": False,
+        }
+        headers = {
+            "x-goog-api-key": self.settings.api_key.get_secret_value(),
+            "Content-Type": "application/json",
+        }
+        response: requests.Response | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = self.session.post(
+                    GEMINI_INTERACTIONS_URL,
+                    headers=headers,
+                    json=request_body,
+                    timeout=self.timeout_seconds,
+                )
+            except requests.RequestException as exc:
+                if attempt < self.max_retries:
+                    self.sleep_fn(float(2**attempt))
+                    continue
+                raise GeminiAdapterError(
+                    "Gemini request failed; check network and timeout settings."
+                ) from exc
+            if response.status_code in {500, 502, 503, 504} and attempt < self.max_retries:
+                self.sleep_fn(float(2**attempt))
+                continue
+            break
+        assert response is not None
+
+        if not 200 <= response.status_code < 300:
+            status = _safe_gemini_error_status(response)
+            suffix = f" ({status})" if status else ""
+            if response.status_code == 401 or response.status_code == 403:
+                guidance = "Check that GEMINI_API_KEY is active and allowed for the Gemini API."
+            elif response.status_code == 429:
+                guidance = "Check Gemini API quota and rate limits before retrying."
+            elif response.status_code == 503:
+                guidance = (
+                    "Gemini is temporarily unavailable or overloaded; wait briefly and retry."
+                )
+            elif response.status_code in {500, 502, 504}:
+                guidance = "Gemini returned a temporary service error; wait briefly and retry."
+            elif response.status_code == 404:
+                guidance = "Check that the Gemini model name is available to this API project."
+            else:
+                guidance = "Check the Gemini model name and API request settings."
+            raise GeminiAdapterError(
+                f"Gemini request failed with HTTP {response.status_code}{suffix}. {guidance} "
+                "Response text was omitted."
+            )
+        try:
+            response_data = response.json()
+            output_text = _extract_interaction_output_text(response_data)
+            idea = AlphaIdea.model_validate_json(output_text)
+        except (ValueError, ValidationError, TypeError) as exc:
+            raise GeminiAdapterError(
+                "Gemini returned a response that did not match the idea schema."
+            ) from exc
+        return _validate_candidate_against_context(idea, context, GeminiAdapterError)
+
+
+def _check_context_has_catalog(
+    context: SanitizedResearchContext, error_type: type[RuntimeError]
+) -> None:
+    if not context.catalog_fields:
+        raise error_type("The sanitized catalog slice contains no field IDs.")
+    if not context.operator_catalog:
+        raise error_type("The sanitized operator catalog is empty.")
+
+
+def _validate_candidate_against_context(
+    idea: AlphaIdea,
+    context: SanitizedResearchContext,
+    error_type: type[RuntimeError],
+) -> AlphaIdea:
+    allowed_ids = {field.field_id for field in context.catalog_fields}
+    unknown_ids = set(idea.fields) - allowed_ids
+    if unknown_ids:
+        raise error_type("The model returned field IDs outside the supplied catalog slice.")
+    if set(idea.fields) & set(context.used_field_ids):
+        raise error_type("The model reused a field ID marked as already used.")
+    allowed_operators = {operator.name for operator in context.operator_catalog}
+    called_operators = set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", idea.expression))
+    if called_operators - allowed_operators:
+        raise error_type("The model returned operator names outside the supplied catalog.")
+    return idea
+
+
+def _safe_gemini_error_status(response: requests.Response) -> str | None:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return None
+    status = error.get("status")
+    if isinstance(status, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", status):
+        return status
+    return None
+
+
+def _extract_interaction_output_text(response_data: object) -> str:
+    if not isinstance(response_data, dict):
+        raise ValueError("Gemini interaction response must be an object")
+    steps = response_data.get("steps")
+    if not isinstance(steps, list):
+        raise ValueError("Gemini interaction response has no steps")
+    chunks: list[str] = []
+    for step in steps:
+        if not isinstance(step, dict) or step.get("type") != "model_output":
+            continue
+        content = step.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                text = part.get("text")
+                if isinstance(text, str):
+                    chunks.append(text)
+    if not chunks:
+        raise ValueError("Gemini interaction response has no text output")
+    return "".join(chunks)
 
 
 def _extract_output_text(response_data: object) -> str:

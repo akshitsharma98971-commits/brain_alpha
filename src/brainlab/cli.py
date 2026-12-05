@@ -23,8 +23,20 @@ from brainlab.catalog import (
     sync_catalog,
 )
 from brainlab.client import BrainClient
-from brainlab.config import load_openai_settings, load_settings
-from brainlab.llm import OpenAIAdapter, OpenAIAdapterError, SanitizedResearchContext
+from brainlab.config import (
+    load_gemini_settings,
+    load_llm_provider,
+    load_openai_settings,
+    load_settings,
+)
+from brainlab.llm import (
+    GeminiAdapter,
+    GeminiAdapterError,
+    OpenAIAdapter,
+    OpenAIAdapterError,
+    SanitizedResearchContext,
+)
+from brainlab.offline import OfflineIdeaGenerator
 from brainlab.research import ResearchRunner
 from brainlab.simulator import BrainSimulator, TrialLedger
 from brainlab.validation import load_thresholds
@@ -38,6 +50,13 @@ llm_app = typer.Typer(
 )
 app.add_typer(catalog_app, name="catalog")
 app.add_typer(llm_app, name="llm")
+
+
+def _idea_adapter() -> OpenAIAdapter | GeminiAdapter:
+    provider = load_llm_provider()
+    if provider == "gemini":
+        return GeminiAdapter(load_gemini_settings())
+    return OpenAIAdapter(load_openai_settings())
 
 
 @app.command()
@@ -199,8 +218,14 @@ def llm_generate(
         context = SanitizedResearchContext.model_validate_json(
             context_file.read_text(encoding="utf-8")
         )
-        idea = OpenAIAdapter(load_openai_settings()).generate_idea(context)
-    except (OSError, ValueError, ValidationError, OpenAIAdapterError) as exc:
+        idea = _idea_adapter().generate_idea(context)
+    except (
+        OSError,
+        ValueError,
+        ValidationError,
+        OpenAIAdapterError,
+        GeminiAdapterError,
+    ) as exc:
         raise typer.BadParameter(str(exc)) from exc
     output_file.parent.mkdir(parents=True, exist_ok=True)
     output_file.write_text(idea.model_dump_json(indent=2, by_alias=True), encoding="utf-8")
@@ -246,17 +271,26 @@ def research(
     theme: Annotated[str, typer.Option("--theme", help="Economic effect to research")],
     budget: Annotated[int | None, typer.Option("--budget", min=1, max=20)] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+    offline: Annotated[
+        bool,
+        typer.Option("--offline", help="Use local heuristic drafts; make no network/API calls."),
+    ] = False,
     database: Annotated[Path, typer.Option("--db")] = DEFAULT_DB_PATH,
 ) -> None:
-    """Generate, validate, simulate, and rank a bounded set of candidates."""
+    """Generate and validate candidates; optionally simulate them on BRAIN."""
     try:
         thresholds = load_thresholds()
         search = thresholds["search"]
         session_budget = budget or int(search["session_budget"])
-        brain_client = None if dry_run else BrainClient(load_settings())
+        brain_client = None if dry_run or offline else BrainClient(load_settings())
+        generator = (
+            OfflineIdeaGenerator().generate_idea
+            if offline
+            else lambda context: _idea_adapter().generate_idea(context)
+        )
         runner = ResearchRunner(
             catalog=CatalogStore(database),
-            generator=lambda context: OpenAIAdapter(load_openai_settings()).generate_idea(context),
+            generator=generator,
             simulator=BrainSimulator(brain_client) if brain_client is not None else None,
             brain_client=brain_client,
             thresholds=thresholds,
@@ -267,13 +301,15 @@ def research(
             session_id=session_id,
             session_budget=session_budget,
             daily_cap=int(search["daily_simulation_cap"]),
-            dry_run=dry_run,
+            dry_run=dry_run or offline,
+            offline=offline,
         )
     except (
         AuditError,
         AuthenticationError,
         CatalogError,
         OpenAIAdapterError,
+        GeminiAdapterError,
         ValueError,
         OSError,
         requests.RequestException,
@@ -290,6 +326,13 @@ def research(
         None,
     )
     typer.echo(f"Examined {len(candidates)} ideas. Report: {report}")
+    if offline:
+        valid_count = sum(row["status"] == "OFFLINE_DRAFT" for row in candidates)
+        typer.echo(
+            f"Created {valid_count} locally generated draft(s). No network/API calls or "
+            "simulations were made; static checks only. All remain UNSUBMITTED."
+        )
+        return
     if winner:
         if winner["status"] == "PASSING_CANDIDATE":
             typer.echo(

@@ -8,7 +8,7 @@ Local research tooling for **WorldQuant BRAIN**. Every candidate remains manual-
 
 - **Manual-only workflow:** No `/submit` endpoint exists anywhere in the codebase (`tests/test_safety_guard.py` enforces this).
 - **Local secrets stay local:** `.env`, `.session/`, `data/`, `reports/`, `queue/`, and `.venv/` are all gitignored.
-- **Sanitized LLM inputs:** Only catalog metadata, used field IDs, alpha metrics, and journal summaries are sent to OpenAI's Responses API—never passwords, cookies, headers, or raw price/fundamental values.
+- **Sanitized LLM inputs:** Only catalog metadata, used field IDs, alpha metrics, and journal summaries are sent to the selected model provider—never passwords, cookies, headers, or raw price/fundamental values.
 - **Bounded budgets & kill switch:** Simulation counts are capped by `config/thresholds.yaml` and tracked in local SQLite. Creating a `STOP` file in the repository root halts further simulations.
 
 ---
@@ -17,7 +17,7 @@ Local research tooling for **WorldQuant BRAIN**. Every candidate remains manual-
 
 - **Python 3.11 or newer** (`python3.11 --version`) or [`uv`](https://docs.astral.sh/uv/)
 - A **WorldQuant BRAIN** account
-- An **OpenAI API key** (for `brainlab llm generate` and `brainlab research`)
+- A **Gemini API key** or **OpenAI API key** for model-generated ideas; neither is needed for offline drafts
 
 ---
 
@@ -67,6 +67,15 @@ Verify the CLI installed properly:
 brainlab --help
 ```
 
+If zsh says `command not found: brainlab`, activate this repository's virtual environment and install the local package:
+
+```bash
+cd /path/to/brain_alpha
+source .venv/bin/activate
+python -m pip install -e .
+brainlab --help
+```
+
 ---
 
 ## 2. Configure Local Environment (`.env`)
@@ -85,7 +94,12 @@ BRAIN_BASE_URL=https://api.worldquantbrain.com
 REQUEST_TIMEOUT_SECONDS=30
 MAX_RETRIES=5
 
-# OpenAI configuration (used by `brainlab llm generate` and `brainlab research`)
+# Select the Gemini adapter (or set LLM_PROVIDER=openai)
+LLM_PROVIDER=gemini
+GEMINI_API_KEY=your_gemini_api_key
+GEMINI_MODEL=gemini-3.5-flash
+
+# Optional OpenAI configuration
 OPENAI_API_KEY=your_openai_api_key
 OPENAI_MODEL=gpt-6.2-sol
 OPENAI_REASONING_EFFORT=medium
@@ -173,7 +187,7 @@ brainlab llm context \
 
 Omit `--used-field` if you have no prior fields to exclude. Inspect `queue/context.json` to confirm it contains only catalog metadata, operator descriptions, and metrics.
 
-2. Generate one draft candidate via OpenAI's [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) (incurs one paid API call; does not simulate or submit):
+2. Generate one draft candidate via the selected model provider (does not simulate or submit). The default Gemini adapter uses Google's [Interactions API](https://ai.google.dev/gemini-api/docs/get-started) with structured JSON output:
 
 ```bash
 brainlab llm generate queue/context.json --output queue/idea.json
@@ -183,7 +197,17 @@ brainlab llm generate queue/context.json --output queue/idea.json
 
 `brainlab research` selects a theme-relevant slice of your synced catalog, generates up to 3 distinct ideas, runs static syntax/complexity/template checks, optionally simulates valid candidates on BRAIN, reads metrics and platform checks, and writes JSON + Markdown candidate cards under `reports/candidates/`.
 
-1. **Dry-run first** (calls OpenAI to generate and statically validate ideas, without authenticating to BRAIN or running simulations):
+### No model API: local offline drafts
+
+Use `--offline` to avoid OpenAI, Gemini, and BRAIN network calls entirely:
+
+```bash
+brainlab research --theme "cash conversion quality" --offline
+```
+
+This reads the existing local catalog, creates simple one-field heuristic drafts, applies static checks, and writes candidate reports. It requires `data/catalog.sqlite3` to already contain synced fields and operators. An offline run cannot sync a missing catalog, simulate returns, verify alpha quality, or identify a statistically best alpha. Candidates are labeled `OFFLINE_DRAFT` and stay `UNSUBMITTED`.
+
+1. **Dry-run first** (calls the selected provider to generate and statically validate ideas, without authenticating to BRAIN or running simulations):
 
 ```bash
 brainlab research --theme "cash conversion quality" --dry-run
@@ -203,7 +227,7 @@ brainlab research --theme "cash conversion quality" --budget 10
 
 ## 7. Run Tests & Checks
 
-All tests use mocked HTTP and local temp storage—no live BRAIN or OpenAI calls are made:
+All tests use mocked HTTP and local temp storage—no live BRAIN, OpenAI, or Gemini calls are made:
 
 ```bash
 pytest
@@ -224,7 +248,7 @@ pre-commit run --all-files
 - `src/brainlab/client.py` — Rate-paced HTTP client and `.session/cookies.json` persistence
 - `src/brainlab/catalog.py` — Sync and search local BRAIN datasets, fields, and operators
 - `src/brainlab/audit.py` — Portfolio alpha audit and correlation flagging
-- `src/brainlab/llm.py` — Sanitized context schema and OpenAI Responses API adapter
+- `src/brainlab/llm.py` — Sanitized context schema and Gemini/OpenAI idea adapters
 - `src/brainlab/validation.py` — Static FastExpr and threshold checks
 - `src/brainlab/simulator.py` — Sequential simulation runner and SQLite trial budget ledger
 - `src/brainlab/research.py` — Bounded theme-based research pipeline and candidate reports
