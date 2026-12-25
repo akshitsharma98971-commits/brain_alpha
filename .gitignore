@@ -1,0 +1,16 @@
+.env
+.session/
+data/
+ledger/
+reports/
+queue/
+playbook/empirical_findings_*.md
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.py[cod]
+*.egg-info/
+*.sqlite3
+*.db
+.DS_Store

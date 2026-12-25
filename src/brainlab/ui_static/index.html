@@ -1,0 +1,672 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BRAIN Alpha Lab Studio</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121826;
+      --panel-2: #182032;
+      --border: #263147;
+      --text: #e6edf7;
+      --muted: #8ea0bd;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 24px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand h1 { font-size: 18px; margin: 0; letter-spacing: 0.2px; }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--muted);
+    }
+    .badge.safe { color: var(--green); border-color: rgba(52, 211, 153, 0.35); }
+    .badge.stop { color: var(--red); border-color: rgba(248, 113, 113, 0.45); }
+    .actions { display: flex; align-items: center; gap: 8px; }
+    button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary {
+      background: #0284c7;
+      border-color: #0ea5e9;
+      color: #fff;
+    }
+    button.danger {
+      background: rgba(248, 113, 113, 0.14);
+      border-color: rgba(248, 113, 113, 0.45);
+      color: var(--red);
+    }
+    main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 48px; }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .kpi .label { font-size: 12px; color: var(--muted); }
+    .kpi .value { font-size: 24px; font-weight: 700; margin-top: 4px; }
+    .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 18px;
+      flex-wrap: wrap;
+    }
+    .tab {
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      padding: 10px 14px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .panel h2 { font-size: 15px; margin: 0 0 12px; }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 16px;
+    }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    input, select, textarea {
+      width: 100%;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    textarea { min-height: 70px; resize: vertical; }
+    .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 10px; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; align-items: end; }
+    .toolbar > div { min-width: 130px; flex: 1; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; }
+    code, pre { font-family: var(--mono); font-size: 12px; }
+    pre {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .pill {
+      display: inline-block;
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-weight: 600;
+    }
+    .pill.pass { background: rgba(52, 211, 153, 0.16); color: var(--green); }
+    .pill.fail { background: rgba(248, 113, 113, 0.15); color: var(--red); }
+    .pill.warn { background: rgba(251, 191, 36, 0.15); color: var(--amber); }
+    .hidden { display: none; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .expr-cell { max-width: 420px; word-break: break-word; font-family: var(--mono); font-size: 11.5px; }
+    .status-msg { font-size: 12px; color: var(--green); margin-top: 8px; }
+    .error-msg { font-size: 12px; color: var(--red); margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>BRAIN Alpha Lab Studio</h1>
+      <span class="badge safe">Manual-Only (UNSUBMITTED)</span>
+      <span id="stopBadge" class="badge">STOP: OFF</span>
+    </div>
+    <div class="actions">
+      <button id="toggleStopBtn" class="danger">Enable STOP</button>
+      <button id="refreshBtn" class="primary">Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="kpis">
+      <div class="kpi">
+        <div class="label">Total Trials</div>
+        <div class="value" id="kpiTotal">-</div>
+        <div class="sub" id="kpiSource">Loading...</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Passing Drafts (UNSUBMITTED)</div>
+        <div class="value" id="kpiPassed" style="color: var(--green)">-</div>
+        <div class="sub">Ready for manual BRAIN review</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Catalog Fields / Operators</div>
+        <div class="value" id="kpiCatalog">-</div>
+        <div class="sub" id="kpiCatalogSub">Synced local SQLite</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Antigravity Queue</div>
+        <div class="value" id="kpiQueue">-</div>
+        <div class="sub" id="kpiQueueSub">queue/ui_request.json & candidates.json</div>
+      </div>
+    </section>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="studio">Antigravity Studio</button>
+      <button class="tab" data-tab="trials">Trials &amp; Alphas</button>
+      <button class="tab" data-tab="pyramid">Pyramid Gaps</button>
+      <button class="tab" data-tab="catalog">Catalog Explorer</button>
+    </div>
+
+    <!-- TAB 1: ANTIGRAVITY STUDIO -->
+    <section id="tab-studio" class="tab-panel">
+      <div class="grid-2">
+        <div class="panel">
+          <h2>1. Alpha Request Builder (for Antigravity)</h2>
+          <div class="form-row">
+            <div>
+              <label for="reqRegion">Region</label>
+              <select id="reqRegion">
+                <option value="USA">USA</option>
+                <option value="CHN">CHN</option>
+                <option value="EUR">EUR</option>
+                <option value="IND">IND</option>
+                <option value="GLB">GLB</option>
+                <option value="ASI">ASI</option>
+              </select>
+            </div>
+            <div>
+              <label for="reqUniverse">Universe</label>
+              <input id="reqUniverse" value="TOP3000" />
+            </div>
+            <div>
+              <label for="reqDelay">Delay</label>
+              <select id="reqDelay">
+                <option value="1">D1</option>
+                <option value="0">D0</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row">
+            <div>
+              <label for="reqCategory">Dataset Category</label>
+              <input id="reqCategory" placeholder="e.g. Analyst, Model, Fundamental" />
+            </div>
+            <div>
+              <label for="reqProdCorr">Target ProdCorr &lt;</label>
+              <input id="reqProdCorr" type="number" step="0.05" value="0.60" />
+            </div>
+            <div>
+              <label for="reqCount">Candidates</label>
+              <input id="reqCount" type="number" min="1" max="20" value="5" />
+            </div>
+          </div>
+          <div style="margin-bottom: 10px;">
+            <label for="reqTheme">Theme / Hypothesis Goal</label>
+            <input id="reqTheme" placeholder="e.g. Orthogonal Analyst revision dispersion alpha" />
+          </div>
+          <div style="margin-bottom: 12px;">
+            <label for="reqNotes">Constraints / Notes</label>
+            <textarea id="reqNotes" placeholder="Optional: neutralization, turnover target, avoid specific fields..."></textarea>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button id="saveRequestBtn" class="primary">Save Request (queue/ui_request.json)</button>
+            <button id="copyPromptBtn">Copy Antigravity Prompt</button>
+          </div>
+          <div id="requestStatus"></div>
+          <pre id="promptPreview" style="margin-top:10px;">Save a request to generate an Antigravity prompt.</pre>
+        </div>
+
+        <div class="panel">
+          <h2>2. Live Antigravity Queue (queue/candidates.json)</h2>
+          <div style="display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
+            <button id="validateQueueBtn" class="primary">Validate Locally (No API)</button>
+            <button id="reloadQueueBtn">Reload Queue</button>
+          </div>
+          <div id="queueMeta" class="muted" style="margin-bottom:8px;">Loading queue...</div>
+          <div id="validateOutput"></div>
+          <div id="candidatesList"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: TRIALS -->
+    <section id="tab-trials" class="tab-panel hidden">
+      <div class="panel">
+        <h2>Simulation Trials &amp; Passing Drafts</h2>
+        <div class="toolbar">
+          <div>
+            <label for="fRegion">Region</label>
+            <select id="fRegion">
+              <option value="">All</option>
+              <option value="USA">USA</option>
+              <option value="CHN">CHN</option>
+              <option value="EUR">EUR</option>
+              <option value="IND">IND</option>
+              <option value="GLB">GLB</option>
+              <option value="ASI">ASI</option>
+            </select>
+          </div>
+          <div>
+            <label for="fDecision">Decision</label>
+            <select id="fDecision">
+              <option value="">All</option>
+              <option value="PASS_UNSUBMITTED">PASS_UNSUBMITTED</option>
+              <option value="REJECTED_GATES">REJECTED_GATES</option>
+              <option value="SIMULATION_ERROR">SIMULATION_ERROR</option>
+            </select>
+          </div>
+          <div>
+            <label for="fSharpe">Min Sharpe</label>
+            <input id="fSharpe" type="number" step="0.1" placeholder="e.g. 1.58" />
+          </div>
+          <div>
+            <label for="fProdCorr">Max ProdCorr</label>
+            <input id="fProdCorr" type="number" step="0.05" placeholder="e.g. 0.60" />
+          </div>
+          <div>
+            <label for="fSearch">Search Expr / ID / Cat</label>
+            <input id="fSearch" placeholder="e.g. mdl175 or omJqMAqm" />
+          </div>
+          <div style="flex:0;">
+            <button id="filterTrialsBtn" class="primary">Apply</button>
+          </div>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>ID / Alpha</th>
+                <th>Region</th>
+                <th>Category</th>
+                <th>Decision</th>
+                <th>Sharpe</th>
+                <th>Fitness</th>
+                <th>Turnover</th>
+                <th>Margin</th>
+                <th>ProdCorr</th>
+                <th>Expression</th>
+              </tr>
+            </thead>
+            <tbody id="trialsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: PYRAMID GAPS -->
+    <section id="tab-pyramid" class="tab-panel hidden">
+      <div class="panel">
+        <h2>Pyramid Gap Analyzer</h2>
+        <div class="toolbar">
+          <div>
+            <label for="pRegion">Region</label>
+            <select id="pRegion">
+              <option value="USA">USA</option>
+              <option value="CHN">CHN</option>
+              <option value="EUR">EUR</option>
+              <option value="IND">IND</option>
+              <option value="GLB">GLB</option>
+              <option value="ASI">ASI</option>
+            </select>
+          </div>
+          <div>
+            <label for="pDelay">Delay</label>
+            <select id="pDelay">
+              <option value="1">D1</option>
+              <option value="0">D0</option>
+            </select>
+          </div>
+          <div style="flex:0;">
+            <button id="loadPyramidBtn" class="primary">Scan Gaps</button>
+          </div>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Category</th>
+                <th>Usable Fields</th>
+                <th>Underused</th>
+                <th>Draft</th>
+                <th>Confirmed</th>
+                <th>Suggested Theme</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="pyramidBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: CATALOG -->
+    <section id="tab-catalog" class="tab-panel hidden">
+      <div class="panel">
+        <h2>Catalog Explorer (Coverage &ge; 70%)</h2>
+        <div class="toolbar">
+          <div>
+            <label for="cQuery">Search Fields / Operators</label>
+            <input id="cQuery" placeholder="e.g. analyst, accruals, ts_zscore" />
+          </div>
+          <div>
+            <label for="cCategory">Dataset Category</label>
+            <input id="cCategory" placeholder="Optional: Model, Analyst..." />
+          </div>
+          <div style="flex:0;">
+            <button id="searchCatalogBtn" class="primary">Search</button>
+          </div>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Field ID</th>
+                <th>Type</th>
+                <th>Dataset</th>
+                <th>Category</th>
+                <th>Coverage</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+            <tbody id="catalogBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let currentStop = false;
+
+    async function api(url, options = {}) {
+      const res = await fetch(url, options);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Request failed");
+      return data;
+    }
+
+    function esc(v) {
+      return String(v ?? "").replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    function fmtNum(v, digits = 2) {
+      if (v === null || v === undefined || v === "") return "-";
+      const n = Number(v);
+      return Number.isFinite(n) ? n.toFixed(digits) : "-";
+    }
+
+    function buildPromptText(req) {
+      if (!req) return "Save a request to generate an Antigravity prompt.";
+      return `Read queue/ui_request.json, pull brainlab agent context for ${req.region} D${req.delay} (${req.dataset_category || "Auto"}), author ${req.count} falsifiable FastExpr candidates into queue/candidates.json targeting "${req.theme}" (ProdCorr < ${req.target_prod_corr}), validate with brainlab agent validate, and simulate with brainlab agent simulate.`;
+    }
+
+    async function loadOverview() {
+      const data = await api("/api/overview");
+      $("kpiTotal").textContent = data.counts.total ?? 0;
+      $("kpiPassed").textContent = data.counts.passed ?? 0;
+      $("kpiSource").textContent = `Source: ${data.source}`;
+      $("kpiCatalog").textContent = `${data.catalog.fields ?? 0} / ${data.catalog.operators ?? 0}`;
+      $("kpiQueue").textContent = data.queue.has_candidates ? "Candidates Ready" : (data.queue.has_request ? "Request Pending" : "Idle");
+      $("kpiQueueSub").textContent = `req=${data.queue.has_request ? "yes" : "no"} | brief=${data.queue.has_brief ? "yes" : "no"} | cand=${data.queue.has_candidates ? "yes" : "no"}`;
+      currentStop = Boolean(data.stop_active);
+      $("stopBadge").textContent = `STOP: ${currentStop ? "ACTIVE" : "OFF"}`;
+      $("stopBadge").className = `badge ${currentStop ? "stop" : "safe"}`;
+      $("toggleStopBtn").textContent = currentStop ? "Clear STOP" : "Enable STOP";
+    }
+
+    async function loadQueue() {
+      const data = await api("/api/queue");
+      if (data.ui_request) {
+        const r = data.ui_request;
+        $("reqRegion").value = r.region || "USA";
+        $("reqUniverse").value = r.universe || "TOP3000";
+        $("reqDelay").value = String(r.delay ?? 1);
+        $("reqCategory").value = r.dataset_category || "";
+        $("reqProdCorr").value = r.target_prod_corr ?? 0.60;
+        $("reqCount").value = r.count ?? 5;
+        $("reqTheme").value = r.theme || "";
+        $("reqNotes").value = r.notes || "";
+        $("promptPreview").textContent = buildPromptText(r);
+      }
+      const briefText = data.agent_brief
+        ? `Brief: ${data.agent_brief.region} D${data.agent_brief.delay} (${data.agent_brief.dataset_category || "Auto"}, ${data.agent_brief.fields_count} fields)`
+        : "No queue/agent_brief.json yet.";
+      $("queueMeta").textContent = `${briefText} | Candidates in queue/candidates.json: ${data.candidates.length}`;
+
+      const listEl = $("candidatesList");
+      if (!data.candidates.length) {
+        listEl.innerHTML = `<p class="muted">No candidates in <code>queue/candidates.json</code> yet. Ask Antigravity to generate candidates!</p>`;
+        return;
+      }
+      listEl.innerHTML = data.candidates.map((item, idx) => {
+        const idea = item.idea || item;
+        const expr = idea.expression || "";
+        return `
+          <div style="border:1px solid var(--border); border-radius:8px; padding:10px; margin-bottom:8px; background:var(--panel-2);">
+            <div style="display:flex; justify-content:space-between; gap:8px; align-items:center;">
+              <strong>#${idx + 1} ${esc(idea.category_target || "Regular")} · ${esc(idea.dataset_category || "")}</strong>
+              <button onclick="navigator.clipboard.writeText(${JSON.stringify(expr)})">Copy Expr</button>
+            </div>
+            <div class="muted" style="margin:4px 0;">${esc(idea.hypothesis || "")}</div>
+            <pre style="margin:6px 0 0;">${esc(expr)}</pre>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function loadTrials() {
+      const params = new URLSearchParams({
+        region: $("fRegion").value,
+        decision: $("fDecision").value,
+        min_sharpe: $("fSharpe").value,
+        max_prod_corr: $("fProdCorr").value,
+        q: $("fSearch").value,
+        limit: "100",
+      });
+      const data = await api(`/api/trials?${params}`);
+      $("trialsBody").innerHTML = data.trials.map((row) => {
+        const dec = row.decision || row.status || "-";
+        const cls = dec === "PASS_UNSUBMITTED" ? "pass" : (dec === "SIMULATION_ERROR" ? "warn" : "fail");
+        const expr = row.expression || "";
+        return `
+          <tr>
+            <td><code>T${esc(row.trial_id)}</code><br><span class="muted">${esc(row.alpha_id || "-")}</span></td>
+            <td>${esc(row.region || "-")} D${esc(row.delay ?? "-")}</td>
+            <td>${esc(row.dataset_category || "-")}</td>
+            <td><span class="pill ${cls}">${esc(dec)}</span></td>
+            <td>${fmtNum(row.sharpe)}</td>
+            <td>${fmtNum(row.fitness)}</td>
+            <td>${fmtNum(row.turnover, 3)}</td>
+            <td>${fmtNum(row.margin)}</td>
+            <td>${fmtNum(row.production_correlation, 3)}</td>
+            <td class="expr-cell">${esc(expr)}<br><button style="margin-top:4px;padding:3px 8px;font-size:11px;" onclick="navigator.clipboard.writeText(${JSON.stringify(expr)})">Copy</button></td>
+          </tr>
+        `;
+      }).join("") || `<tr><td colspan="10" class="muted">No matching trials found.</td></tr>`;
+    }
+
+    async function loadPyramid() {
+      const region = $("pRegion").value;
+      const delay = $("pDelay").value;
+      const data = await api(`/api/pyramid?region=${encodeURIComponent(region)}&delay=${encodeURIComponent(delay)}`);
+      $("pyramidBody").innerHTML = data.gaps.map((g) => `
+        <tr>
+          <td><strong>${esc(g.dataset_category)}</strong></td>
+          <td>${esc(g.usable_fields)}</td>
+          <td>${esc(g.underused_fields)}</td>
+          <td>${esc(g.draft_count)}</td>
+          <td>${esc(g.confirmed_count)}</td>
+          <td>${esc(g.suggested_theme)}</td>
+          <td><button onclick='targetGap(${JSON.stringify(region)}, ${Number(delay)}, ${JSON.stringify(g.dataset_category)}, ${JSON.stringify(g.suggested_theme)})'>Target Gap</button></td>
+        </tr>
+      `).join("") || `<tr><td colspan="7" class="muted">No synced catalog found for ${esc(region)} D${esc(delay)}. Run brainlab catalog sync first.</td></tr>`;
+    }
+
+    window.targetGap = (region, delay, category, theme) => {
+      $("reqRegion").value = region;
+      $("reqDelay").value = String(delay);
+      $("reqCategory").value = category;
+      $("reqTheme").value = theme;
+      document.querySelector('[data-tab="studio"]').click();
+    };
+
+    async function loadCatalog() {
+      const params = new URLSearchParams({
+        q: $("cQuery").value,
+        category: $("cCategory").value,
+        limit: "80",
+      });
+      const data = await api(`/api/catalog?${params}`);
+      $("catalogBody").innerHTML = data.fields.map((f) => `
+        <tr>
+          <td><code>${esc(f.id)}</code></td>
+          <td>${esc(f.type || "-")}</td>
+          <td>${esc(f.dataset || "-")}</td>
+          <td>${esc(f.dataset_category || "-")}</td>
+          <td>${f.coverage !== null && f.coverage !== undefined ? (Number(f.coverage) * 100).toFixed(0) + "%" : "-"}</td>
+          <td>${esc(f.description || "")}</td>
+        </tr>
+      `).join("") || `<tr><td colspan="6" class="muted">No catalog fields found (run brainlab catalog sync).</td></tr>`;
+    }
+
+    document.querySelectorAll(".tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".tab-panel").forEach((p) => p.classList.add("hidden"));
+        btn.classList.add("active");
+        $(`tab-${btn.dataset.tab}`).classList.remove("hidden");
+        if (btn.dataset.tab === "trials") loadTrials();
+        if (btn.dataset.tab === "pyramid") loadPyramid();
+        if (btn.dataset.tab === "catalog") loadCatalog();
+      });
+    });
+
+    $("saveRequestBtn").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/request", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            region: $("reqRegion").value,
+            universe: $("reqUniverse").value,
+            delay: Number($("reqDelay").value),
+            dataset_category: $("reqCategory").value,
+            target_prod_corr: Number($("reqProdCorr").value),
+            count: Number($("reqCount").value),
+            theme: $("reqTheme").value,
+            notes: $("reqNotes").value,
+          }),
+        });
+        $("promptPreview").textContent = buildPromptText(res.saved);
+        $("requestStatus").innerHTML = `<div class="status-msg">Saved to queue/ui_request.json</div>`;
+        loadOverview();
+      } catch (err) {
+        $("requestStatus").innerHTML = `<div class="error-msg">${esc(err.message)}</div>`;
+      }
+    });
+
+    $("copyPromptBtn").addEventListener("click", () => {
+      navigator.clipboard.writeText($("promptPreview").textContent);
+      $("requestStatus").innerHTML = `<div class="status-msg">Prompt copied to clipboard.</div>`;
+    });
+
+    $("validateQueueBtn").addEventListener("click", async () => {
+      try {
+        const data = await api("/api/validate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ theme: $("reqTheme").value || "UI validation" }),
+        });
+        $("validateOutput").innerHTML = data.results.map((r) => `
+          <div style="margin-bottom:6px;font-size:12px;">
+            <span class="pill ${r.passed ? "pass" : "fail"}">${r.passed ? "PASS" : "FAIL"}</span>
+            #${r.index + 1} ops=${r.operator_count} fields=${r.field_count} depth=${r.nesting_depth}
+            ${r.issues.map((i) => `<div class="muted">${esc(i.severity)} ${esc(i.code)}: ${esc(i.message)}</div>`).join("")}
+          </div>
+        `).join("");
+      } catch (err) {
+        $("validateOutput").innerHTML = `<div class="error-msg">${esc(err.message)}</div>`;
+      }
+    });
+
+    $("toggleStopBtn").addEventListener("click", async () => {
+      await api("/api/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ active: !currentStop }),
+      });
+      loadOverview();
+    });
+
+    $("refreshBtn").addEventListener("click", () => { loadOverview(); loadQueue(); });
+    $("reloadQueueBtn").addEventListener("click", loadQueue);
+    $("filterTrialsBtn").addEventListener("click", loadTrials);
+    $("loadPyramidBtn").addEventListener("click", loadPyramid);
+    $("searchCatalogBtn").addEventListener("click", loadCatalog);
+
+    loadOverview();
+    loadQueue();
+  </script>
+</body>
+</html>
