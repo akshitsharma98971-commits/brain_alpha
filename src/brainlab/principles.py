@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 
@@ -331,7 +332,7 @@ def get_principles_prompt(dataset_category: str, theme: str = "") -> str:
         f"Templates: {patterns}. "
         f"Guardrails: {bp.anti_patterns} "
         "Strict Targets: Sharpe>=1.58 (PowerPool>=1.0), Fitness>=1.0, "
-        "Turnover<0.25, Margin>=5bps, SubUniv>=70%, ProdCorr<0.65 (hard <0.70)."
+        "Turnover<0.25, Margin>=5bps, SubUniv>=70%, ProdCorr<0.60 (hard <0.65)."
     )
 
 
@@ -343,7 +344,7 @@ def get_checker_principles_prompt(dataset_category: str) -> str:
         f"Cont-Kukanov-Stoikov OFI, Bailey-López de Prado DSR/PBO): Domain={bp.category}. "
         "1) Cut high turnover (>=0.30) via decay<=5 or ts_mean(..., 10/21) or trade_when. "
         "2) Raise sub-universe Sharpe/balance via SUBINDUSTRY neut or Amihud/Cap control. "
-        "3) If ProdCorr >= 0.65, NEVER tweak windows/decay; redesign via regression_neut "
+        "3) If ProdCorr >= 0.60, NEVER tweak windows/decay; redesign via regression_neut "
         "against crowded Value/Volatility/Momentum factors or asset/OFI/disposition mechanisms."
     )
 
@@ -374,3 +375,149 @@ def prioritize_complementary_fields(
             remaining.append(f)
 
     return pair_hits + remaining
+
+
+class EpistemicLabel(StrEnum):
+    """Distinguishes verified knowledge from observations, assumptions, and speculation."""
+
+    DOCUMENTED_KNOWLEDGE = "DOCUMENTED_KNOWLEDGE"
+    HISTORICAL_OBSERVATION = "HISTORICAL_OBSERVATION"
+    REASONABLE_ASSUMPTION = "REASONABLE_ASSUMPTION"
+    SPECULATION = "SPECULATION"
+
+
+@dataclass(frozen=True)
+class EconomicHypothesisSpec:
+    """15-element structured economic hypothesis specification."""
+
+    economic_mechanism: str
+    economic_motivation: str
+    supporting_evidence: str
+    counterparty: str
+    information_source: str
+    expected_relationship: str
+    expected_horizon: str
+    observable_assumptions: str
+    alternative_explanations: str
+    failure_conditions: str
+    falsification_criteria: str
+    data_requirements: str
+    research_contribution: str
+    related_historical_experiments: str
+    potential_confounders: str
+    epistemic_labels: dict[str, EpistemicLabel] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class HypothesisAuditResult:
+    """Result of auditing economic hypothesis rigor before allocating simulation budget."""
+
+    passed: bool
+    completeness_score: float
+    missing_fields: list[str]
+    unsupported_claims: list[str]
+    epistemic_breakdown: dict[str, str]
+    compute_justification: str
+
+
+_REQUIRED_HYPOTHESIS_FIELDS: tuple[str, ...] = (
+    "economic_mechanism",
+    "economic_motivation",
+    "supporting_evidence",
+    "counterparty",
+    "information_source",
+    "expected_relationship",
+    "expected_horizon",
+    "observable_assumptions",
+    "alternative_explanations",
+    "failure_conditions",
+    "falsification_criteria",
+    "data_requirements",
+    "research_contribution",
+    "related_historical_experiments",
+    "potential_confounders",
+)
+
+_WEAK_CLAIM_PATTERNS: tuple[str, ...] = (
+    "magic",
+    "just works",
+    "high sharpe",
+    "good correlation",
+    "tbd",
+    "todo",
+    "n/a",
+    "unknown",
+    "trust me",
+    "curve fit",
+)
+
+
+def validate_economic_hypothesis(
+    spec: EconomicHypothesisSpec | dict[str, Any],
+    *,
+    min_completeness: float = 0.80,
+) -> HypothesisAuditResult:
+    """Validate that an economic hypothesis is falsifiable, grounded, and worth compute."""
+    data = spec.__dict__ if isinstance(spec, EconomicHypothesisSpec) else dict(spec)
+    missing: list[str] = []
+    unsupported: list[str] = []
+    epistemic: dict[str, str] = {}
+    raw_labels = data.get("epistemic_labels") or {}
+
+    for fname in _REQUIRED_HYPOTHESIS_FIELDS:
+        val = str(data.get(fname) or "").strip()
+        if len(val) < 8:
+            missing.append(fname)
+            continue
+        low = val.lower()
+        if any(pat in low for pat in _WEAK_CLAIM_PATTERNS):
+            unsupported.append(f"{fname}: contains unsupported or vague placeholder language")
+        if fname in raw_labels:
+            label = raw_labels[fname]
+            epistemic[fname] = label.value if isinstance(label, EpistemicLabel) else str(label)
+        elif fname == "supporting_evidence":
+            epistemic[fname] = EpistemicLabel.DOCUMENTED_KNOWLEDGE.value
+        elif fname == "related_historical_experiments":
+            epistemic[fname] = EpistemicLabel.HISTORICAL_OBSERVATION.value
+        else:
+            epistemic[fname] = EpistemicLabel.REASONABLE_ASSUMPTION.value
+
+    present_count = len(_REQUIRED_HYPOTHESIS_FIELDS) - len(missing)
+    score = round(present_count / len(_REQUIRED_HYPOTHESIS_FIELDS), 4)
+    core_missing = [
+        f
+        for f in (
+            "economic_mechanism",
+            "counterparty",
+            "falsification_criteria",
+            "failure_conditions",
+        )
+        if f in missing
+    ]
+    passed = (score >= min_completeness) and not core_missing and not unsupported
+
+    if passed:
+        justification = (
+            f"APPROVED FOR COMPUTE (completeness={score:.0%}): Mechanism='"
+            f"{str(data.get('economic_mechanism', ''))[:80]}', "
+            f"Counterparty='{str(data.get('counterparty', ''))[:60]}', "
+            f"Falsification='{str(data.get('falsification_criteria', ''))[:60]}'."
+        )
+    else:
+        reasons = []
+        if core_missing:
+            reasons.append(f"missing core fields {core_missing}")
+        if missing:
+            reasons.append(f"completeness={score:.0%} < {min_completeness:.0%}")
+        if unsupported:
+            reasons.append(f"unsupported claims={unsupported}")
+        justification = f"REJECTED FOR COMPUTE: {'; '.join(reasons)}."
+
+    return HypothesisAuditResult(
+        passed=passed,
+        completeness_score=score,
+        missing_fields=missing,
+        unsupported_claims=unsupported,
+        epistemic_breakdown=epistemic,
+        compute_justification=justification,
+    )

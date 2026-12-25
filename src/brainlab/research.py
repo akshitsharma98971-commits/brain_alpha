@@ -934,6 +934,7 @@ class ResearchRunner:
                         hypothesis_id=cand["hypothesis_id"],
                         iteration=1,
                         dataset_category=cand["dataset_category"],
+                        family_id=cand.get("family_id", ""),
                         candidate_index=idx,
                     )
                     for idx, (idea, cand, _) in enumerate(screened_tasks)
@@ -978,6 +979,8 @@ class ResearchRunner:
                             session_budget=session_budget,
                             daily_cap=daily_cap,
                             hypothesis_cap=hypothesis_cap,
+                            dataset_category=cand["dataset_category"],
+                            family_id=cand.get("family_id", ""),
                         )
                         sim_outcomes.append((idea, cand, sim_res, ctx))
                     except StopRequested as exc:
@@ -1156,6 +1159,7 @@ class ResearchRunner:
                             parent_trial_id=r_cand.get("parent_trial_id"),
                             iteration=int(r_cand["iteration"]),
                             dataset_category=r_cand["dataset_category"],
+                            family_id=r_cand.get("family_id", ""),
                             candidate_index=idx,
                         )
                         for idx, (r_idea, r_cand, _) in enumerate(round_tasks)
@@ -1193,6 +1197,7 @@ class ResearchRunner:
                                 parent_trial_id=r_cand.get("parent_trial_id"),
                                 iteration=int(r_cand["iteration"]),
                                 dataset_category=r_cand["dataset_category"],
+                                family_id=r_cand.get("family_id", ""),
                             )
                             next_round.append((r_idea, r_cand, sim_res, ctx_obj))
                         except (StopRequested, BudgetExceeded) as exc:

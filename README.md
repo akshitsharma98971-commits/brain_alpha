@@ -21,9 +21,9 @@ Antigravity acts as the single Quant Researcher + Generator + Checker/Refiner di
    ```
 4. **Simulate & evaluate via BRAIN multi-sim (`brainlab agent simulate`):**
    ```bash
-   brainlab agent simulate queue/candidates.json --multi-sim --batch-size 10 --concurrency 6 --push-github
+   brainlab agent simulate queue/candidates.json --multi-sim --batch-size 10 --concurrency 6
    ```
-   All metrics, sub-universe checks, correlations, failed gates, and diagnostic reasons are written to `data/trials.sqlite3`, `ledger/`, `reports/candidates/`, and `reports/runs/` so Antigravity can iterate and refine passing finalists or kill weak ideas cleanly.
+   All metrics, sub-universe checks, correlations, failed gates, and diagnostic reasons are written locally to `data/trials.sqlite3`, `ledger/`, `reports/candidates/`, and `reports/runs/` (all gitignored by default) so Antigravity can iterate and refine passing finalists or kill weak ideas cleanly.
 
 ---
 
@@ -91,8 +91,8 @@ The research agent is built on four core pillars:
 5. **Full Validation (`src/brainlab/validation.py`, `src/brainlab/research.py`):**
    - Evaluates Sharpe (including multiple-testing Sharpe premium `+0.15` after `10` family trials), Fitness, Turnover, Margin (`>= 5 bps`), Single-Year PnL Share (`<= 40%`), Sub-Universe Sharpe Ratio (`>= 70%`), Self/Production Correlation, and live BRAIN platform checks (`N/A` blocks promotion).
 
-6. **Review and Learn (`src/brainlab/research.py`, `src/brainlab/github_sync.py`):**
-   - Saves raw results to SQLite, promotes only the **single best version per hypothesis** to `reports/candidates/candidate-*.md`, updates `ledger/pyramid_coverage.md` and `ledger/hypothesis_library.md`, writes sanitized run summaries to `reports/runs/`, and optionally commits/pushes to GitHub.
+6. **Review and Learn (`src/brainlab/research.py`):**
+   - Saves raw results to SQLite, promotes only the **single best version per hypothesis** to `reports/candidates/candidate-*.md`, and updates local `ledger/` and `reports/runs/` snapshots (all gitignored by default for WorldQuant BRAIN confidentiality; only push to a **private** repo if you explicitly enable it).
 
 ---
 
@@ -216,7 +216,7 @@ If BRAIN requires a **Persona biometric verification**, `brainlab auth` opens th
 3. Open **Actions → BRAIN Alpha Research (GitHub Runner) → Run workflow**:
    - Choose `mode`: `research` (or `catalog-sync`, `audit`, `recover`)
    - Set `budget` (`1` to `400`, default `60`), `target_alphas` (`1` to `3`), `batch_size` (`10`), `concurrency` (`6`), `multi_sim` (`true`), `auto_gap` (`true`)
-4. Review the **GitHub Step Summary**, downloadable **Artifacts** (`reports/`, `ledger/`), and committed logs in `reports/runs/` and `ledger/`.
+4. Review the **GitHub Step Summary** and downloadable **Artifacts** (`reports/`, `ledger/`). *(Keep your fork **private** if you enable committing `reports/` or `ledger/` back to GitHub.)*
 
 ---
 
@@ -227,13 +227,13 @@ If BRAIN requires a **Persona biometric verification**, `brainlab auth` opens th
 brainlab ui
 brainlab agent context --limit 40 --output queue/agent_brief.json
 brainlab agent validate queue/candidates.json
-brainlab agent simulate queue/candidates.json --multi-sim --batch-size 10 --concurrency 6 --push-github
+brainlab agent simulate queue/candidates.json --multi-sim --batch-size 10 --concurrency 6
 
 # Inspect ranked Pyramid Gaps
 brainlab pyramid --region USA
 
 # Run Dual-AI 6-step research (60-sim benchmark per target alpha, multi-sim enabled)
-brainlab research --target-alphas 1 --budget 60 --batch-size 10 --concurrency 6 --push-github
+brainlab research --target-alphas 1 --budget 60 --batch-size 10 --concurrency 6
 
 # Target a specific theme or dataset category (up to 400 simulations)
 brainlab research --theme "analyst revision velocity" --category Analyst --budget 180 --target-alphas 3
@@ -281,7 +281,6 @@ The `playbook/` directory distills operational rules from classic quantitative f
 - [`playbook/prod_corr.md`](playbook/prod_corr.md) — Hard correlation ceilings & anti-gaming rule
 - [`playbook/regions.md`](playbook/regions.md) — Regional equity scopes & liquidity transfer checks
 - [`playbook/principles_library.md`](playbook/principles_library.md) — Operational FastExpr & quantitative principles distilled into `src/brainlab/principles.py`
-- [`playbook/empirical_findings_2026_12.md`](playbook/empirical_findings_2026_12.md) — Empirical findings from multi-region research waves (ProdCorr ceilings & region/universe mechanics)
 - [`playbook/research_auditor_chn.md`](playbook/research_auditor_chn.md) — CHN research auditor protocol (factor-family redundancy, sign-flip drag audit, DSR)
 - [`playbook/chn_literature_corpus.md`](playbook/chn_literature_corpus.md) — 100-source China A-share empirical literature corpus
 
@@ -321,4 +320,6 @@ The `playbook/` directory distills operational rules from classic quantitative f
 
 **License:** [MIT License](LICENSE)
 
-**Privacy:** `.env`, `.session/`, `data/`, `queue/`, and `reports/candidates/` are gitignored. Only sanitized `ledger/` and `reports/runs/` summaries are tracked for GitHub history.
+**Privacy & WorldQuant BRAIN Compliance:** `.env`, `.session/`, `data/`, `queue/`, `ledger/`, `reports/`, and `playbook/empirical_findings_*.md` are gitignored by default. Never commit or publish Alpha IDs, FastExpr alpha formulas, simulation outputs, or proprietary BRAIN dataset/field IDs to a public repository.
+
+**Contributing:** Contributions are welcome! Fork the repo, create a feature branch, verify changes with `.venv/bin/python -m pytest -q` and `.venv/bin/ruff check .`, and open a Pull Request.

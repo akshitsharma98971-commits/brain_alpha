@@ -1009,6 +1009,31 @@ def agent_check_cmd(
         )
 
 
+@agent_app.command("memory-brief")
+def agent_memory_brief_cmd(
+    topic: Annotated[str, typer.Option("--topic")] = "",
+    family_id: Annotated[str, typer.Option("--family-id")] = "",
+    category: Annotated[str, typer.Option("--category")] = "",
+    region: Annotated[str, typer.Option("--region")] = "USA",
+    trial_db: Annotated[Path, typer.Option("--trial-db")] = DEFAULT_TRIAL_DB,
+    as_json: Annotated[bool, typer.Option("--json")] = True,
+) -> None:
+    """Query persistent SQLite research memory & prior family outcomes before simulating."""
+    ledger = TrialLedger(trial_db)
+    brief = ledger.pre_investigation_brief(
+        topic, family_id=family_id, dataset_category=category, region=region
+    )
+    if as_json:
+        typer.echo(json.dumps(brief, indent=2, default=str))
+        return
+    typer.echo(
+        f"AlreadyInvestigated={brief['already_investigated']} "
+        f"PriorTrials={brief['prior_trial_count']} "
+        f"Promoted={brief['prior_promoted_count']} "
+        f"Rec={brief['recommendation']}"
+    )
+
+
 @analytics_app.command("report")
 def analytics_report_cmd(
     trial_db: Annotated[Path, typer.Option("--trial-db")] = DEFAULT_TRIAL_DB,

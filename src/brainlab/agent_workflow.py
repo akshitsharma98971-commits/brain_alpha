@@ -444,6 +444,7 @@ def run_agent_candidates(
                 parent_trial_id=sub.parent_trial_id,
                 iteration=sub.iteration,
                 dataset_category=cand["dataset_category"],
+                family_id=cand.get("family_id", ""),
                 candidate_index=idx,
             )
             for idx, (sub, cand, _) in enumerate(screened)
@@ -554,6 +555,7 @@ def run_agent_candidates(
                         parent_trial_id=ref_cand.get("parent_trial_id"),
                         iteration=int(ref_cand["iteration"]),
                         dataset_category=ref_cand["dataset_category"],
+                        family_id=ref_cand.get("family_id", ""),
                     )
                     ref_diag, _ = runner._evaluate_simulation_outcome(
                         idea=next_idea,
@@ -647,3 +649,110 @@ def check_agent_alphas(
             }
         )
     return results
+
+
+def run_internal_review_roles(
+    idea: AlphaIdea,
+    context: SanitizedResearchContext,
+    *,
+    ledger: TrialLedger | None = None,
+    family_id: str = "",
+    dataset_category: str = "",
+    thresholds: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Execute the 7 internal research review roles deterministically before simulation."""
+    from brainlab.principles import validate_economic_hypothesis
+    from brainlab.research_auditor import assess_research_similarity, classify_factor_families
+
+    cfg = thresholds or load_thresholds()
+    econ_audit = validate_economic_hypothesis(
+        {
+            "economic_mechanism": idea.hypothesis,
+            "economic_motivation": idea.inefficiency,
+            "supporting_evidence": idea.inefficiency,
+            "counterparty": idea.counterparty,
+            "information_source": ", ".join(idea.fields),
+            "expected_relationship": idea.expected_sign,
+            "expected_horizon": idea.horizon,
+            "observable_assumptions": idea.inefficiency,
+            "alternative_explanations": ", ".join(idea.known_risks),
+            "failure_conditions": idea.failure_conditions,
+            "falsification_criteria": idea.falsification_test,
+            "data_requirements": ", ".join(idea.fields),
+            "research_contribution": idea.why_not_a_clone,
+            "related_historical_experiments": family_id or "none_specified",
+            "potential_confounders": ", ".join(idea.known_risks),
+        },
+        min_completeness=0.75,
+    )
+    math_res = validate_idea(idea, context, cfg, ignore_used_fields=False)
+    prior_trials = ledger.recent_trials(limit=100) if ledger is not None else []
+    similarity = assess_research_similarity(
+        idea.expression,
+        idea.hypothesis,
+        prior_trials,
+        candidate_fields=idea.fields,
+    )
+    memory_brief = (
+        ledger.pre_investigation_brief(
+            idea.hypothesis,
+            family_id=family_id,
+            dataset_category=dataset_category,
+            region=idea.settings.region,
+        )
+        if ledger is not None
+        else {"already_investigated": False, "recommendation": "NO_LEDGER"}
+    )
+    families = classify_factor_families(idea.expression, idea.fields)
+    critical_flags: list[str] = []
+    if not econ_audit.passed:
+        critical_flags.extend(econ_audit.unsupported_claims or econ_audit.missing_fields)
+    if not math_res.passed:
+        critical_flags.extend(i.code for i in math_res.issues if i.severity == "FAIL")
+    if similarity.is_duplicate:
+        critical_flags.append(f"DUPLICATE_RESEARCH:{similarity.similarity_level}")
+
+    approved = econ_audit.passed and math_res.passed and not similarity.is_duplicate
+    return {
+        "approved_for_simulation": approved,
+        "roles": {
+            "economic_researcher": {
+                "passed": econ_audit.passed,
+                "completeness_score": econ_audit.completeness_score,
+                "compute_justification": econ_audit.compute_justification,
+            },
+            "dataset_analyst": {
+                "fields": idea.fields,
+                "field_count": math_res.field_count,
+            },
+            "mathematical_reviewer": {
+                "passed": math_res.passed,
+                "operator_count": math_res.operator_count,
+                "nesting_depth": math_res.nesting_depth,
+                "canonical_expression": math_res.canonical_expression,
+                "issues": [i.code for i in math_res.issues],
+            },
+            "experimental_designer": {
+                "family_id": family_id,
+                "factor_families": families,
+                "category_target": idea.category_target,
+            },
+            "statistical_reviewer": {
+                "prior_family_trials": (
+                    ledger.count_family_trials(
+                        family_id=family_id,
+                        dataset_category=dataset_category,
+                        region=idea.settings.region,
+                    )
+                    if ledger is not None and family_id
+                    else 0
+                ),
+            },
+            "critical_reviewer": {
+                "is_duplicate": similarity.is_duplicate,
+                "similarity_level": similarity.similarity_level,
+                "critical_flags": critical_flags,
+            },
+            "research_archivist": memory_brief,
+        },
+    }

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from brainlab.config import load_validated_thresholds
 from brainlab.llm import AlphaIdea
 from brainlab.validation import GateResult
 
@@ -84,16 +85,20 @@ def diagnose_trial(
     prod_corr = metrics.get("production_correlation")
     year_share = metrics.get("max_single_year_pnl_share")
 
-    search = (thresholds or {}).get("search", {})
+    if thresholds is None:
+        thresholds = load_validated_thresholds()[0].to_thresholds_dict()
+    search = thresholds.get("search", {})
     global_cfg = search.get("global", {})
     cat_key = idea.category_target.lower()
-    cat_cfg = search.get(cat_key, {})
-    self_max = float(cat_cfg.get("self_correlation_max", 0.70))
-    prod_max = float(cat_cfg.get("production_correlation_max", 0.65))
-    tvr_cap = float(global_cfg.get("turnover_hard_cap", 0.30))
-    year_cap = float(global_cfg.get("max_single_year_pnl_share", 0.40))
-    decay_max = int(global_cfg.get("decay_max", 5))
-    margin_min = float(global_cfg.get("margin_min_bps", 5.0))
+    cat_cfg = search.get(cat_key, {}) or search.get("regular", {})
+    self_max = float(cat_cfg["self_correlation_max"])
+    prod_max = float(cat_cfg.get("production_correlation_max", 0.60))
+    sharpe_min = float(cat_cfg["sharpe_min"])
+    tvr_cap = float(global_cfg["turnover_hard_cap"])
+    year_cap = float(global_cfg["max_single_year_pnl_share"])
+    decay_max = int(global_cfg["decay_max"])
+    margin_min = float(global_cfg["margin_min_bps"])
+    viable_sharpe_floor = float(global_cfg.get("viable_sharpe_floor", 0.75))
 
     # Guardrail: Never tune parameters to reduce correlation.
     if self_corr is not None and self_corr >= self_max:
@@ -131,13 +136,14 @@ def diagnose_trial(
             "Negate the outer expression (-1 * (...)) and verify economic expected_sign alignment.",
         )
 
-    if sharpe is not None and sharpe < 0.75:
+    if sharpe is not None and sharpe < viable_sharpe_floor:
         return Diagnosis(
             "STOP_WEAK",
-            f"Baseline signal too weak (Sharpe={sharpe:.2f} < 0.75); not feasible.",
+            f"Baseline signal too weak (Sharpe={sharpe:.2f} < {viable_sharpe_floor:.2f}); "
+            "not feasible.",
         )
 
-    # Turnover / fitness / margin refinement on viable signals (Sharpe >= 0.75)
+    # Turnover / fitness / margin refinement on viable signals (Sharpe >= viable_sharpe_floor)
     if turnover is not None and turnover >= tvr_cap:
         if turnover >= 0.60 and "ts_mean(" not in idea.expression:
             return Diagnosis(
@@ -190,7 +196,7 @@ def diagnose_trial(
         )
 
     if any(code.startswith("LOW_ROBUST_UNIVERSE") for code in live_upper) and (
-        sharpe is not None and sharpe >= 1.58
+        sharpe is not None and sharpe >= sharpe_min
     ):
         return Diagnosis(
             "REFINE_ONE_SETTING",
@@ -200,7 +206,7 @@ def diagnose_trial(
             "power(rank(adv20), 2)) or test an uncrowded institutional/analyst dataset.",
         )
 
-    if "LOW_ASI_JPN_SHARPE" in live_upper and (sharpe is not None and sharpe >= 1.58):
+    if "LOW_ASI_JPN_SHARPE" in live_upper and (sharpe is not None and sharpe >= sharpe_min):
         return Diagnosis(
             "REFINE_ONE_SETTING",
             f"Failed ASI Japan sub-region Sharpe check (Sharpe={sharpe:.2f}).",
@@ -208,8 +214,8 @@ def diagnose_trial(
             "COUNTRY neutralization) or switch to fields with broader Japan coverage.",
         )
 
-    # Viable Sharpe (0.75..1.57) or low fitness: let Checker AI apply one structural fix.
-    if sharpe is not None and sharpe >= 0.75:
+    # Viable Sharpe or low fitness: let Checker AI apply one structural fix.
+    if sharpe is not None and sharpe >= viable_sharpe_floor:
         combined_fails = sorted(failed_codes | live_upper)
         return Diagnosis(
             "REFINE_ONE_SETTING",

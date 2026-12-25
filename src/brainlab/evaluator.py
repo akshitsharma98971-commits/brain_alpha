@@ -11,7 +11,16 @@ import requests
 
 from .client import BrainClient
 from .config import ThresholdsConfig, load_validated_thresholds
-from .decisions import Decision, EvaluationCompleteness, ManualSubmissionStatus
+from .decisions import (
+    Decision,
+    EligibilityStatus,
+    EvaluationCompleteness,
+    InfrastructureStatus,
+    ManualSubmissionStatus,
+    gate_code_to_failure_code,
+    is_correlation_failure_code,
+    normalize_correlation_gate_id,
+)
 from .diagnostics import Diagnosis, diagnose_trial
 from .ledger import TrialLedger
 from .llm import AlphaIdea
@@ -37,6 +46,11 @@ class StructuredDiagnosis:
     completeness: str
     family_trial_count: int = 0
     deflated_sharpe_ratio: float | None = None
+    dsr_status: str = "INSUFFICIENT_DATA"
+    dsr_heuristic_annual_approx: float | None = None
+    primary_taxonomy_code: str = "NONE"
+    taxonomy_failure_codes: list[str] = field(default_factory=list)
+    infrastructure_status: str = InfrastructureStatus.OK.value
     error_detail: str = ""
     summary_text: str = ""
 
@@ -52,7 +66,10 @@ class EvaluationOutcome:
     """Complete result from the shared evaluation service."""
 
     decision: Decision
+    economic_decision: Decision
     completeness: EvaluationCompleteness
+    infrastructure_status: InfrastructureStatus
+    eligibility_status: EligibilityStatus
     is_eligible: bool
     manual_submission_status: ManualSubmissionStatus
     metrics: dict[str, float | None]
@@ -255,9 +272,9 @@ def _required_threshold_snapshot(
     )
     return {
         "sharpe_min": round(cat.sharpe_min + premium, 4),
-        "fitness_min": cat.fitness_min,
+        "fitness_min": getattr(cat, "fitness_min", None),
         "self_correlation_max": cat.self_correlation_max,
-        "production_correlation_max": cat.production_correlation_max,
+        "production_correlation_max": getattr(cat, "production_correlation_max", None),
         "turnover_min": thresholds_cfg.search.global_gates.turnover_min,
         "turnover_hard_cap": thresholds_cfg.search.global_gates.turnover_hard_cap,
         "margin_min_bps": thresholds_cfg.search.global_gates.margin_min_bps,
@@ -289,6 +306,58 @@ def _classify_failure_action(
             f"API error prevented evaluation: {error_detail or 'unknown error'}",
             [],
         )
+
+    failure_codes = [g.code for g in hard_failed] + [f"LIVE:{c}" for c in live_failed]
+    if hard_failed or live_failed:
+        primary = failure_codes[0] if failure_codes else "UNKNOWN_FAILURE"
+        secondary = failure_codes[1:]
+        if any(is_correlation_failure_code(code) for code in failure_codes):
+            return (
+                Decision.STOP_CORR,
+                primary,
+                "Correlation ceiling breached; do not parameter-sweep to reduce correlation.",
+                secondary,
+            )
+
+        if idea is not None:
+            diag: Diagnosis = diagnose_trial(
+                idea,
+                error_detail=error_detail,
+                metrics=metrics,
+                gates=gates,
+                failed_live_checks=live_failed,
+                iteration=iteration,
+                max_iterations=max_iterations,
+                thresholds=thresholds_dict,
+            )
+            action_text = f"{diag.action}: {diag.reason}"
+            if diag.justified_change:
+                action_text += f" | Next: {diag.justified_change}"
+            if diag.action == "PROMOTE":
+                return Decision.PROMOTE, "NONE", action_text, []
+            if diag.action == "STOP_CORR":
+                return Decision.STOP_CORR, primary, action_text, secondary
+            if diag.action in {"STOP_ERROR"}:
+                return Decision.STOP_ERROR, primary, action_text, secondary
+            if diag.action in {"STOP_WEAK", "STOP_BUDGET", "STOP_REGIME"}:
+                return Decision.STOP_WEAK, primary, action_text, secondary
+            return Decision.REFINE, primary, action_text, secondary
+
+        viable_floor = float(
+            (thresholds_dict.get("search") or {}).get("global", {}).get("viable_sharpe_floor", 0.75)
+        )
+        sharpe_val = metrics.get("sharpe")
+        if sharpe_val is not None and sharpe_val < viable_floor:
+            decision = Decision.STOP_WEAK
+        else:
+            decision = Decision.STOP_WEAK if iteration >= max_iterations else Decision.REFINE
+        return (
+            decision,
+            primary,
+            f"Failed mandatory gates ({', '.join(failure_codes)}).",
+            secondary,
+        )
+
     if completeness == EvaluationCompleteness.INCOMPLETE_DATA:
         missing_codes = [g.code for g in missing_gates]
         primary = missing_codes[0] if missing_codes else "INCOMPLETE_DATA"
@@ -298,56 +367,12 @@ def _classify_failure_action(
             f"Missing mandatory gate metrics ({', '.join(missing_codes)}); marked incomplete.",
             missing_codes[1:],
         )
-    if not hard_failed and not live_failed:
-        return (
-            Decision.PROMOTE,
-            "NONE",
-            "All mandatory quantitative, correlation, and platform gates passed.",
-            [],
-        )
 
-    failure_codes = [g.code for g in hard_failed] + [f"LIVE:{c}" for c in live_failed]
-    primary = failure_codes[0] if failure_codes else "UNKNOWN_FAILURE"
-    secondary = failure_codes[1:]
-
-    if any(code in {"SELF_CORRELATION", "PROD_CORRELATION"} for code in failure_codes):
-        return (
-            Decision.STOP_CORR,
-            primary,
-            "Correlation ceiling breached; do not parameter-sweep to reduce correlation.",
-            secondary,
-        )
-
-    if idea is not None:
-        diag: Diagnosis = diagnose_trial(
-            idea,
-            error_detail=error_detail,
-            metrics=metrics,
-            gates=gates,
-            failed_live_checks=live_failed,
-            iteration=iteration,
-            max_iterations=max_iterations,
-            thresholds=thresholds_dict,
-        )
-        action_text = f"{diag.action}: {diag.reason}"
-        if diag.justified_change:
-            action_text += f" | Next: {diag.justified_change}"
-        if diag.action == "PROMOTE":
-            return Decision.PROMOTE, "NONE", action_text, []
-        if diag.action == "STOP_CORR":
-            return Decision.STOP_CORR, primary, action_text, secondary
-        if diag.action in {"STOP_ERROR"}:
-            return Decision.STOP_ERROR, primary, action_text, secondary
-        if diag.action in {"STOP_WEAK", "STOP_BUDGET"}:
-            return Decision.STOP_WEAK, primary, action_text, secondary
-        return Decision.REFINE, primary, action_text, secondary
-
-    decision = Decision.STOP_WEAK if iteration >= max_iterations else Decision.REFINE
     return (
-        decision,
-        primary,
-        f"Failed mandatory gates ({', '.join(failure_codes)}).",
-        secondary,
+        Decision.PROMOTE,
+        "NONE",
+        "All mandatory quantitative, correlation, and platform gates passed.",
+        [],
     )
 
 
@@ -400,15 +425,21 @@ def evaluate_metrics_offline(
             "LOW_SUB_UNIVERSE_SHARPE": "sub_universe_sharpe_check",
             "IS_LADDER_SHARPE": "is_ladder_check",
             "CONCENTRATED_WEIGHT": "concentrated_weight_check",
-            "POWER_POOL_CORRELATION": "power_pool_check",
+            "POWER_POOL_CORRELATION": "power_pool_correlation_check",
         }
         for item in platform_checks:
             if not isinstance(item, dict):
                 continue
             cname = str(item.get("name") or "").upper()
+            norm_corr = normalize_correlation_gate_id(cname)
+            canonical_name = norm_corr.value if norm_corr is not None else cname
             res_str = str(item.get("result") or "").upper()
-            if res_str in {"FAIL", "FAILED"} and cname and cname not in live_failed:
-                live_failed.append(cname)
+            if (
+                res_str in {"FAIL", "FAILED"}
+                and canonical_name
+                and canonical_name not in live_failed
+            ):
+                live_failed.append(canonical_name)
             mapped = name_map.get(cname)
             if mapped and res_str in {"PASS", "PASSED", "FAIL", "FAILED"}:
                 platform_dict[mapped] = res_str in {"PASS", "PASSED"}
@@ -447,18 +478,23 @@ def evaluate_metrics_offline(
         completeness = EvaluationCompleteness.COMPLETE
 
     dsr: float | None = None
+    dsr_status = "INSUFFICIENT_DATA"
+    dsr_heuristic: float | None = None
     sharpe_val = metrics.get("sharpe")
     if sharpe_val is not None and yearly_records:
-        # Compute DSR only when real yearly recordset length provides an observation horizon.
-        n_obs = max(len(yearly_records) * 252, 252)
-        dsr = round(
+        # Annual summary rows lack daily return series, skewness, and kurtosis.
+        # Never fabricate an exact DSR from annual summaries; store only an explicitly
+        # labeled heuristic approximation and keep deflated_sharpe_ratio=None.
+        n_obs_approx = max(len(yearly_records) * 252, 252)
+        dsr_heuristic = round(
             deflated_sharpe_ratio_estimate(
                 sharpe_val,
                 n_trials=max(resolved_family_count, 1),
-                n_obs=n_obs,
+                n_obs=n_obs_approx,
             ),
             4,
         )
+        dsr_status = "HEURISTIC_ANNUAL_APPROX_ONLY"
 
     max_iters = thresholds_cfg.search.max_simulations_per_hypothesis
     decision, primary_code, recommended_action, secondary_codes = _classify_failure_action(
@@ -476,14 +512,31 @@ def evaluate_metrics_offline(
         error_detail=error_detail,
     )
 
-    is_eligible = decision == Decision.PROMOTE and completeness == EvaluationCompleteness.COMPLETE
+    infra_status = InfrastructureStatus.API_ERROR if api_error else InfrastructureStatus.OK
+    is_eligible = (
+        decision == Decision.PROMOTE
+        and completeness == EvaluationCompleteness.COMPLETE
+        and infra_status == InfrastructureStatus.OK
+    )
+    eligibility_status = (
+        EligibilityStatus.ELIGIBLE if is_eligible else EligibilityStatus.INELIGIBLE
+    )
     req_thresholds = _required_threshold_snapshot(
         category_target, thresholds_cfg, resolved_family_count
     )
 
+    taxonomy_codes: list[str] = []
+    if primary_code != "NONE":
+        for raw_code in [primary_code, *secondary_codes]:
+            mapped_tax = gate_code_to_failure_code(raw_code)
+            if mapped_tax not in taxonomy_codes:
+                taxonomy_codes.append(mapped_tax)
+    primary_taxonomy = taxonomy_codes[0] if taxonomy_codes else "NONE"
+
     summary_parts = [
         f"decision={decision.value}",
         f"completeness={completeness.value}",
+        f"infra={infra_status.value}",
         f"primary={primary_code}",
     ]
     if missing_metrics:
@@ -491,8 +544,8 @@ def evaluate_metrics_offline(
     if secondary_codes:
         summary_parts.append(f"secondary={','.join(secondary_codes)}")
     summary_parts.append(f"family_trials={resolved_family_count}")
-    if dsr is not None:
-        summary_parts.append(f"dsr={dsr:.4f}")
+    if dsr_heuristic is not None:
+        summary_parts.append(f"dsr_heuristic={dsr_heuristic:.4f}({dsr_status})")
     summary_parts.append(f"action={recommended_action}")
     summary_text = " | ".join(summary_parts)
 
@@ -511,13 +564,21 @@ def evaluate_metrics_offline(
         completeness=completeness.value,
         family_trial_count=resolved_family_count,
         deflated_sharpe_ratio=dsr,
+        dsr_status=dsr_status,
+        dsr_heuristic_annual_approx=dsr_heuristic,
+        primary_taxonomy_code=primary_taxonomy,
+        taxonomy_failure_codes=taxonomy_codes,
+        infrastructure_status=infra_status.value,
         error_detail=error_detail,
         summary_text=summary_text,
     )
 
     return EvaluationOutcome(
         decision=decision,
+        economic_decision=decision,
         completeness=completeness,
+        infrastructure_status=infra_status,
+        eligibility_status=eligibility_status,
         is_eligible=is_eligible,
         manual_submission_status=(
             ManualSubmissionStatus.MANUAL_REVIEW_READY

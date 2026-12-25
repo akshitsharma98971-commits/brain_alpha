@@ -57,6 +57,9 @@ _TRIAL_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("http_attempts", "INTEGER NOT NULL DEFAULT 0"),
     ("platform_accepted", "INTEGER NOT NULL DEFAULT 0"),
     ("manual_submission_status", "TEXT NOT NULL DEFAULT 'UNSUBMITTED'"),
+    ("failure_category", "TEXT NOT NULL DEFAULT ''"),
+    ("infrastructure_status", "TEXT NOT NULL DEFAULT 'OK'"),
+    ("eligibility_status", "TEXT NOT NULL DEFAULT 'INELIGIBLE'"),
     ("error_detail", "TEXT NOT NULL DEFAULT ''"),
 )
 
@@ -143,6 +146,57 @@ class TrialLedger:
                 PRIMARY KEY (region, delay, dataset_category)
             )"""
         )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trials_family_region "
+            "ON simulation_trials(family_id, region)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trials_hypothesis ON simulation_trials(hypothesis_id)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trials_cat_region "
+            "ON simulation_trials(dataset_category, region)"
+        )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS research_families (
+                family_id TEXT PRIMARY KEY,
+                factor_family TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                canonical_mechanism TEXT NOT NULL DEFAULT '',
+                region TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )"""
+        )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS research_memory (
+                memory_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                memory_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                family_id TEXT NOT NULL DEFAULT '',
+                hypothesis_id TEXT NOT NULL DEFAULT '',
+                dataset_category TEXT NOT NULL DEFAULT '',
+                region TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '',
+                evidence_provenance TEXT NOT NULL DEFAULT '',
+                confidence TEXT NOT NULL DEFAULT 'OBSERVED',
+                created_at TEXT NOT NULL
+            )"""
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_type_family "
+            "ON research_memory(memory_type, family_id)"
+        )
+        try:
+            connection.execute(
+                """CREATE VIRTUAL TABLE IF NOT EXISTS research_memory_fts USING fts5(
+                    title, content, tags, family_id, dataset_category,
+                    content='research_memory', content_rowid='memory_id'
+                )"""
+            )
+        except sqlite3.OperationalError:
+            pass
         connection.commit()
         return connection
 
@@ -199,9 +253,7 @@ class TrialLedger:
                     "AND status NOT IN ('BATCH_FALLBACK', 'SUPERSEDED')",
                     (family_id, region),
                 ).fetchone()
-                count = int(row[0]) if row else 0
-                if count > 0 or not dataset_category:
-                    return count
+                return int(row[0]) if row else 0
             if dataset_category:
                 row = connection.execute(
                     "SELECT COUNT(*) FROM simulation_trials "
@@ -443,13 +495,19 @@ class TrialLedger:
         result: dict[str, Any],
         simulation_id: str | None = None,
         error_detail: str = "",
+        failure_category: str = "",
+        infrastructure_status: str = "",
     ) -> None:
         with self._lock, self._connect() as connection:
             connection.execute(
                 """UPDATE simulation_trials
                 SET status = ?, alpha_id = ?, result_json = ?,
                     simulation_id = COALESCE(?, simulation_id),
-                    error_detail = CASE WHEN ? != '' THEN ? ELSE error_detail END
+                    error_detail = CASE WHEN ? != '' THEN ? ELSE error_detail END,
+                    failure_category = CASE WHEN ? != '' THEN ? ELSE failure_category END,
+                    infrastructure_status = CASE
+                        WHEN ? != '' THEN ? ELSE infrastructure_status
+                    END
                 WHERE trial_id = ?""",
                 (
                     status,
@@ -458,6 +516,10 @@ class TrialLedger:
                     simulation_id,
                     error_detail,
                     error_detail,
+                    failure_category,
+                    failure_category,
+                    infrastructure_status,
+                    infrastructure_status,
                     trial_id,
                 ),
             )
@@ -477,11 +539,14 @@ class TrialLedger:
         completeness: str = "",
         diagnostics_json: str = "{}",
         manual_submission_status: str | None = None,
+        infrastructure_status: str = "",
+        eligibility_status: str = "",
         config_hash: str | None = None,
         config_json: str | None = None,
     ) -> None:
         now = datetime.now(LOCAL_TIMEZONE).isoformat()
         canonical_decision = normalize_decision(decision).value
+        eff_elig = eligibility_status or ("ELIGIBLE" if is_eligible else "INELIGIBLE")
         with self._lock, self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
@@ -493,6 +558,10 @@ class TrialLedger:
                     completeness = CASE WHEN ? != '' THEN ? ELSE completeness END,
                     diagnostics_json = CASE WHEN ? != '{}' THEN ? ELSE diagnostics_json END,
                     manual_submission_status = COALESCE(?, manual_submission_status),
+                    infrastructure_status = CASE
+                        WHEN ? != '' THEN ? ELSE infrastructure_status
+                    END,
+                    eligibility_status = ?,
                     config_hash = COALESCE(?, config_hash),
                     config_json = COALESCE(?, config_json)
                 WHERE trial_id = ?""",
@@ -516,6 +585,9 @@ class TrialLedger:
                     diagnostics_json,
                     diagnostics_json,
                     manual_submission_status,
+                    infrastructure_status,
+                    infrastructure_status,
+                    eff_elig,
                     config_hash,
                     config_json,
                     trial_id,
@@ -696,7 +768,8 @@ class TrialLedger:
                           self_correlation, production_correlation, is_eligible, pyramid_tier,
                           decision, completeness, diagnosis, diagnostics_json,
                           logical_attempts, http_attempts, platform_accepted,
-                          manual_submission_status, error_detail, created_at
+                          manual_submission_status, failure_category, infrastructure_status,
+                          eligibility_status, error_detail, created_at
                    FROM simulation_trials
                    ORDER BY trial_id DESC
                    LIMIT ?""",
@@ -776,4 +849,211 @@ class TrialLedger:
             "summary_json": json_path,
             "pyramid_md": pyramid_path,
             "hypotheses_md": hyp_path,
+        }
+
+    def register_research_family(
+        self,
+        family_id: str,
+        *,
+        factor_family: str = "",
+        description: str = "",
+        canonical_mechanism: str = "",
+        region: str = "",
+    ) -> None:
+        """Persist or update a canonical economic research family in the registry."""
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        with self._lock, self._connect() as connection:
+            existing = connection.execute(
+                "SELECT created_at FROM research_families WHERE family_id = ?",
+                (family_id,),
+            ).fetchone()
+            created = existing["created_at"] if existing else now
+            connection.execute(
+                """INSERT OR REPLACE INTO research_families (
+                    family_id, factor_family, description, canonical_mechanism,
+                    region, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    family_id,
+                    factor_family,
+                    description,
+                    canonical_mechanism,
+                    region,
+                    created,
+                    now,
+                ),
+            )
+
+    def get_research_family(self, family_id: str) -> dict[str, Any] | None:
+        """Fetch a registered research family by ID."""
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM research_families WHERE family_id = ?",
+                (family_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def record_research_memory(
+        self,
+        *,
+        memory_type: str,
+        title: str,
+        content: str,
+        family_id: str = "",
+        hypothesis_id: str = "",
+        dataset_category: str = "",
+        region: str = "",
+        tags: str = "",
+        evidence_provenance: str = "",
+        confidence: str = "OBSERVED",
+    ) -> int:
+        """Persist a structured research memory entry with provenance and FTS indexing."""
+        now = datetime.now(LOCAL_TIMEZONE).isoformat()
+        with self._lock, self._connect() as connection:
+            cur = connection.execute(
+                """INSERT INTO research_memory (
+                    memory_type, title, content, family_id, hypothesis_id,
+                    dataset_category, region, tags, evidence_provenance,
+                    confidence, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    memory_type.upper(),
+                    title,
+                    content,
+                    family_id,
+                    hypothesis_id,
+                    dataset_category,
+                    region,
+                    tags,
+                    evidence_provenance,
+                    confidence.upper(),
+                    now,
+                ),
+            )
+            mem_id = int(cur.lastrowid)
+            try:
+                connection.execute(
+                    """INSERT INTO research_memory_fts (
+                        rowid, title, content, tags, family_id, dataset_category
+                    ) VALUES (?, ?, ?, ?, ?, ?)""",
+                    (mem_id, title, content, tags, family_id, dataset_category),
+                )
+            except sqlite3.OperationalError:
+                pass
+            return mem_id
+
+    def query_research_memory(
+        self,
+        query: str = "",
+        *,
+        memory_type: str | None = None,
+        family_id: str | None = None,
+        dataset_category: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Retrieve relevant historical research memory using FTS5 or indexed filters."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if memory_type:
+            clauses.append("rm.memory_type = ?")
+            params.append(memory_type.upper())
+        if family_id:
+            clauses.append("rm.family_id = ?")
+            params.append(family_id)
+        if dataset_category:
+            clauses.append("rm.dataset_category = ?")
+            params.append(dataset_category)
+
+        with self._lock, self._connect() as connection:
+            if query.strip():
+                tokens = [t for t in query.strip().split() if t.isalnum()]
+                fts_q = " OR ".join(tokens) if tokens else ""
+                if fts_q:
+                    try:
+                        where_sql = (" AND " + " AND ".join(clauses)) if clauses else ""
+                        rows = connection.execute(
+                            f"""SELECT rm.* FROM research_memory rm
+                            JOIN research_memory_fts fts ON rm.memory_id = fts.rowid
+                            WHERE research_memory_fts MATCH ?{where_sql}
+                            ORDER BY rm.memory_id DESC LIMIT ?""",
+                            [fts_q, *params, limit],
+                        ).fetchall()
+                        return [dict(r) for r in rows]
+                    except sqlite3.OperationalError:
+                        pass
+                like = f"%{query.strip()}%"
+                clauses.append("(rm.title LIKE ? OR rm.content LIKE ? OR rm.tags LIKE ?)")
+                params.extend([like, like, like])
+
+            where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            rows = connection.execute(
+                f"SELECT rm.* FROM research_memory rm {where_sql} "
+                "ORDER BY rm.memory_id DESC LIMIT ?",
+                [*params, limit],
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def pre_investigation_brief(
+        self,
+        topic: str,
+        *,
+        family_id: str = "",
+        dataset_category: str = "",
+        region: str = "USA",
+    ) -> dict[str, Any]:
+        """Answer the 6 pre-investigation questions from persistent SQLite history."""
+        memories = self.query_research_memory(
+            topic,
+            family_id=family_id or None,
+            dataset_category=dataset_category or None,
+            limit=10,
+        )
+        with self._lock, self._connect() as connection:
+            if family_id:
+                trials = connection.execute(
+                    """SELECT trial_id, hypothesis_id, expression, decision, completeness,
+                              sharpe, fitness, turnover, production_correlation,
+                              failure_category, diagnosis
+                       FROM simulation_trials
+                       WHERE family_id = ? AND region = ?
+                         AND status NOT IN ('BATCH_FALLBACK', 'SUPERSEDED')
+                       ORDER BY trial_id DESC LIMIT 20""",
+                    (family_id, region),
+                ).fetchall()
+            elif dataset_category:
+                trials = connection.execute(
+                    """SELECT trial_id, hypothesis_id, expression, decision, completeness,
+                              sharpe, fitness, turnover, production_correlation,
+                              failure_category, diagnosis
+                       FROM simulation_trials
+                       WHERE dataset_category = ? AND region = ?
+                         AND status NOT IN ('BATCH_FALLBACK', 'SUPERSEDED')
+                       ORDER BY trial_id DESC LIMIT 20""",
+                    (dataset_category, region),
+                ).fetchall()
+            else:
+                trials = []
+        trial_dicts = [dict(t) for t in trials]
+        promoted = sum(1 for t in trial_dicts if is_promoted_decision(t.get("decision")))
+        incomplete = sum(1 for t in trial_dicts if t.get("completeness") == "INCOMPLETE_DATA")
+        corr_stops = sum(1 for t in trial_dicts if t.get("decision") == "STOP_CORR")
+        failures = [
+            t.get("failure_category") or t.get("decision")
+            for t in trial_dicts
+            if not is_promoted_decision(t.get("decision"))
+        ]
+        return {
+            "already_investigated": bool(trial_dicts or memories),
+            "prior_trial_count": len(trial_dicts),
+            "prior_promoted_count": promoted,
+            "prior_corr_stop_count": corr_stops,
+            "prior_incomplete_count": incomplete,
+            "common_failures": failures[:5],
+            "matching_memories": memories[:5],
+            "missing_evidence_count": incomplete,
+            "recommendation": (
+                "NOVEL_INVESTIGATION"
+                if not trial_dicts and not memories
+                else "CHECK_PRIOR_FINDINGS_BEFORE_SIMULATING"
+            ),
         }

@@ -8,6 +8,7 @@ import sqlite3
 import statistics
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -322,6 +323,25 @@ class CatalogStore:
                 datasets_json TEXT NOT NULL,
                 completed_datasets_json TEXT NOT NULL,
                 complete INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS dataset_intelligence (
+                dataset_id TEXT PRIMARY KEY,
+                definition TEXT NOT NULL DEFAULT '',
+                coverage REAL,
+                publication_timing TEXT NOT NULL DEFAULT '',
+                reporting_delay_days INTEGER,
+                update_frequency TEXT NOT NULL DEFAULT '',
+                historical_start_date TEXT NOT NULL DEFAULT '',
+                regional_applicability TEXT NOT NULL DEFAULT '',
+                missing_value_behavior TEXT NOT NULL DEFAULT '',
+                distribution_notes TEXT NOT NULL DEFAULT '',
+                revision_risk TEXT NOT NULL DEFAULT 'UNKNOWN',
+                lookahead_bias_risk TEXT NOT NULL DEFAULT 'UNKNOWN',
+                related_datasets_json TEXT NOT NULL DEFAULT '[]',
+                previous_outcomes_json TEXT NOT NULL DEFAULT '[]',
+                known_limitations TEXT NOT NULL DEFAULT '',
+                metadata_source TEXT NOT NULL DEFAULT 'verified_catalog',
+                updated_at TEXT NOT NULL DEFAULT ''
             );
             """
         )
@@ -661,4 +681,130 @@ class CatalogStore:
             "used_field_ids": used_field_ids or [],
             "alpha_metrics": [],
             "journal_summaries": [],
+        }
+
+    def upsert_dataset_intelligence(
+        self,
+        dataset_id: str,
+        *,
+        definition: str = "",
+        coverage: float | None = None,
+        publication_timing: str = "",
+        reporting_delay_days: int | None = None,
+        update_frequency: str = "",
+        historical_start_date: str = "",
+        regional_applicability: str = "",
+        missing_value_behavior: str = "",
+        distribution_notes: str = "",
+        revision_risk: str = "UNKNOWN",
+        lookahead_bias_risk: str = "UNKNOWN",
+        related_datasets: list[str] | None = None,
+        previous_outcomes: list[dict[str, Any]] | None = None,
+        known_limitations: str = "",
+        metadata_source: str = "verified_catalog",
+    ) -> None:
+        """Persist verified dataset intelligence without fabricating unavailable fields."""
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            connection.execute(
+                """INSERT OR REPLACE INTO dataset_intelligence (
+                    dataset_id, definition, coverage, publication_timing, reporting_delay_days,
+                    update_frequency, historical_start_date, regional_applicability,
+                    missing_value_behavior, distribution_notes, revision_risk,
+                    lookahead_bias_risk, related_datasets_json, previous_outcomes_json,
+                    known_limitations, metadata_source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    dataset_id,
+                    definition,
+                    coverage,
+                    publication_timing,
+                    reporting_delay_days,
+                    update_frequency,
+                    historical_start_date,
+                    regional_applicability,
+                    missing_value_behavior,
+                    distribution_notes,
+                    revision_risk.upper(),
+                    lookahead_bias_risk.upper(),
+                    json.dumps(related_datasets or []),
+                    json.dumps(previous_outcomes or []),
+                    known_limitations,
+                    metadata_source,
+                    now,
+                ),
+            )
+
+    def get_dataset_intelligence(self, dataset_id: str) -> dict[str, Any] | None:
+        """Retrieve cached dataset intelligence or None if not yet recorded."""
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            row = connection.execute(
+                "SELECT * FROM dataset_intelligence WHERE dataset_id = ?",
+                (dataset_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            data = dict(row)
+            data["related_datasets"] = json.loads(data.pop("related_datasets_json", "[]"))
+            data["previous_outcomes"] = json.loads(data.pop("previous_outcomes_json", "[]"))
+            return data
+
+    def is_dataset_intelligence_stale(
+        self, dataset_id: str, *, max_age_hours: int = 168
+    ) -> bool:
+        """Return True if dataset intelligence is missing or older than max_age_hours."""
+        info = self.get_dataset_intelligence(dataset_id)
+        if info is None or not info.get("updated_at"):
+            return True
+        try:
+            ts = datetime.fromisoformat(str(info["updated_at"]))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=UTC)
+            return datetime.now(UTC) - ts > timedelta(hours=max_age_hours)
+        except ValueError:
+            return True
+
+    def evaluate_dataset_suitability(
+        self,
+        dataset_id: str,
+        *,
+        hypothesis_horizon_days: int = 21,
+        region: str = "USA",
+        min_coverage: float = 0.70,
+    ) -> dict[str, Any]:
+        """Evaluate dataset suitability for a hypothesis; high coverage alone is insufficient."""
+        info = self.get_dataset_intelligence(dataset_id)
+        if info is None:
+            return {
+                "dataset_id": dataset_id,
+                "suitable": False,
+                "reasons": ["NO_VERIFIED_DATASET_INTELLIGENCE"],
+                "metadata_status": "MISSING",
+            }
+        reasons: list[str] = []
+        cov = info.get("coverage")
+        if cov is None or float(cov) < min_coverage:
+            reasons.append(f"COVERAGE_BELOW_MIN ({cov} < {min_coverage})")
+        reg_app = str(info.get("regional_applicability") or "").upper()
+        if reg_app and region.upper() not in reg_app and "GLOBAL" not in reg_app:
+            reasons.append(f"REGION_MISMATCH ({region} not in {reg_app})")
+        lookahead = str(info.get("lookahead_bias_risk") or "UNKNOWN").upper()
+        if lookahead == "HIGH":
+            reasons.append("HIGH_LOOKAHEAD_BIAS_RISK")
+        rep_delay = info.get("reporting_delay_days")
+        if rep_delay is not None and int(rep_delay) > hypothesis_horizon_days:
+            reasons.append(
+                f"REPORTING_DELAY_EXCEEDS_HORIZON ({rep_delay}d > {hypothesis_horizon_days}d)"
+            )
+        return {
+            "dataset_id": dataset_id,
+            "suitable": len(reasons) == 0,
+            "reasons": reasons,
+            "coverage": cov,
+            "lookahead_bias_risk": lookahead,
+            "revision_risk": info.get("revision_risk"),
+            "reporting_delay_days": rep_delay,
+            "metadata_status": "VERIFIED",
         }

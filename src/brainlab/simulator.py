@@ -11,6 +11,7 @@ from typing import Any
 
 import requests
 
+from brainlab.decisions import FailureCode, InfrastructureStatus
 from brainlab.ledger import DEFAULT_TRIAL_DB, LOCAL_TIMEZONE, BudgetExceeded, TrialLedger
 from brainlab.llm import AlphaIdea
 
@@ -41,7 +42,44 @@ class SimulationTask:
     parent_trial_id: int | None = None
     iteration: int = 1
     dataset_category: str = ""
+    family_id: str = ""
     candidate_index: int = 0
+
+
+def classify_simulation_failure(
+    exc: Exception | None = None,
+    detail: str = "",
+) -> tuple[str, str]:
+    """Classify a simulation failure into (failure_category, infrastructure_status)."""
+    low = (detail or "").lower()
+    status_code: int | None = None
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        status_code = exc.response.status_code
+
+    if status_code == 429 or "429" in low or "rate limit" in low or "too many requests" in low:
+        return FailureCode.RATE_LIMIT.value, InfrastructureStatus.RATE_LIMIT.value
+    if status_code in {401, 403} or "unauthorized" in low or "forbidden" in low:
+        return (
+            FailureCode.AUTHENTICATION_FAILURE.value,
+            InfrastructureStatus.AUTHENTICATION_FAILURE.value,
+        )
+    if isinstance(exc, requests.Timeout) or "timed out" in low or "timeout" in low:
+        return FailureCode.TIMEOUT.value, InfrastructureStatus.TIMEOUT.value
+    if "incompatible unit" in low or "unit mismatch" in low:
+        return FailureCode.UNIT_MISMATCH.value, InfrastructureStatus.OK.value
+    if "vector" in low or "matrix" in low or "vec_" in low or "type mismatch" in low:
+        return FailureCode.TYPE_MISMATCH.value, InfrastructureStatus.OK.value
+    if "unsupported operator" in low or "unknown operator" in low:
+        return FailureCode.UNSUPPORTED_OPERATOR.value, InfrastructureStatus.OK.value
+    if status_code == 400 or "syntax" in low or "invalid expression" in low or "parse" in low:
+        return FailureCode.INVALID_EXPRESSION.value, InfrastructureStatus.OK.value
+    if isinstance(exc, requests.RequestException) or (
+        status_code is not None and status_code >= 500
+    ):
+        return FailureCode.API_ERROR.value, InfrastructureStatus.API_ERROR.value
+    if "missing" in low and "response" in low:
+        return FailureCode.API_ERROR.value, InfrastructureStatus.MISSING_RESPONSE.value
+    return FailureCode.API_ERROR.value, InfrastructureStatus.API_ERROR.value
 
 
 def _build_simulation_payload(idea: AlphaIdea) -> dict[str, Any]:
@@ -137,6 +175,7 @@ class BrainSimulator:
         parent_trial_id: int | None = None,
         iteration: int = 1,
         dataset_category: str = "",
+        family_id: str = "",
         existing_trial_id: int | None = None,
     ) -> dict[str, Any]:
         """Run one full simulation; this method never calls any submit endpoint."""
@@ -164,6 +203,7 @@ class BrainSimulator:
                 delay=idea.settings.delay,
                 universe=idea.settings.universe,
                 dataset_category=dataset_category,
+                family_id=family_id,
             )
         post_recorded = False
         try:
@@ -205,12 +245,15 @@ class BrainSimulator:
             if not post_recorded:
                 self.ledger.record_http_attempt(trial_id, accepted=False)
             detail = _extract_api_error_detail(exc) or _safe_error(exc)
+            fail_cat, infra_st = classify_simulation_failure(exc, detail)
             self.ledger.finish_trial(
                 trial_id,
                 status="FAILED",
                 alpha_id=None,
                 result={"error_type": type(exc).__name__, "message": detail},
                 error_detail=detail,
+                failure_category=fail_cat,
+                infrastructure_status=infra_st,
             )
             raise
 
@@ -294,6 +337,7 @@ class BrainSimulator:
                 parent_trial_id=task.parent_trial_id,
                 iteration=task.iteration,
                 dataset_category=task.dataset_category,
+                family_id=task.family_id,
                 existing_trial_id=existing_trial_id,
             )
             return {"candidate_index": task.candidate_index, "ok": True, **sim}
@@ -360,6 +404,7 @@ class BrainSimulator:
                     delay=task.idea.settings.delay,
                     universe=task.idea.settings.universe,
                     dataset_category=task.dataset_category,
+                    family_id=task.family_id,
                 )
                 trial_ids.append(tid)
                 payloads.append(payload)
@@ -399,6 +444,7 @@ class BrainSimulator:
                     for task, tid in zip(accepted_tasks, trial_ids, strict=True)
                 ]
                 return early_failures + fallback_results
+            fail_cat, infra_st = classify_simulation_failure(exc, batch_err)
             for tid in trial_ids:
                 self.ledger.finish_trial(
                     tid,
@@ -406,6 +452,8 @@ class BrainSimulator:
                     alpha_id=None,
                     result={"message": batch_err},
                     error_detail=batch_err,
+                    failure_category=fail_cat,
+                    infrastructure_status=infra_st,
                 )
             return early_failures + [
                 {
@@ -420,6 +468,7 @@ class BrainSimulator:
             ]
         except Exception as exc:
             detail = _safe_error(exc)
+            fail_cat, infra_st = classify_simulation_failure(exc, detail)
             for tid in trial_ids:
                 self.ledger.record_http_attempt(tid, accepted=False)
                 self.ledger.finish_trial(
@@ -428,6 +477,8 @@ class BrainSimulator:
                     alpha_id=None,
                     result={"error_type": type(exc).__name__, "message": detail},
                     error_detail=detail,
+                    failure_category=fail_cat,
+                    infrastructure_status=infra_st,
                 )
             return early_failures + [
                 {
@@ -462,6 +513,7 @@ class BrainSimulator:
                 parent_result = self._poll(location, response.headers.get("Retry-After"))
         except Exception as exc:
             detail = _extract_api_error_detail(exc) or _safe_error(exc)
+            fail_cat, infra_st = classify_simulation_failure(exc, detail)
             for tid in trial_ids:
                 self.ledger.finish_trial(
                     tid,
@@ -470,6 +522,8 @@ class BrainSimulator:
                     result={"error_type": type(exc).__name__, "message": detail},
                     simulation_id=parent_sim_id,
                     error_detail=detail,
+                    failure_category=fail_cat,
+                    infrastructure_status=infra_st,
                 )
             return early_failures + [
                 {

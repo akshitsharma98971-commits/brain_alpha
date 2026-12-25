@@ -325,6 +325,7 @@ def main() -> None:
             parent_trial_id=sub.parent_trial_id,
             iteration=sub.iteration,
             dataset_category=cand["dataset_category"],
+            family_id=cand.get("family_id", ""),
             candidate_index=i,
         )
         for i, (_idx, idea, cand, _ctx, sub) in enumerate(screened)

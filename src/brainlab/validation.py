@@ -62,6 +62,9 @@ class ValidationIssue:
     code: str
     message: str
     severity: str = "FAIL"
+    location: tuple[int, int] | None = None
+    expected_type: str = ""
+    observed_type: str = ""
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,8 @@ class ValidationResult:
     field_count: int
     nesting_depth: int
     window_lengths: list[int]
+    ast_node_count: int = 0
+    canonical_expression: str = ""
 
 
 @dataclass(frozen=True)
@@ -200,6 +205,443 @@ def _is_unitless_expr(arg: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+# ---------------------------------------------------------------------------
+# Structured FastExpr AST parser, type inference, domain & canonicalization
+# ---------------------------------------------------------------------------
+
+_TOKEN_RE = re.compile(
+    r"\s*(?:(?P<NUM>(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?)"
+    r"|(?P<ID>[A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?P<OP>==|!=|<=|>=|&&|\|\||[+\-*/(),=<>!])"
+    r"|(?P<BAD>.))"
+)
+
+
+@dataclass(frozen=True)
+class ExprNode:
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class NumberNode(ExprNode):
+    value: float
+    raw: str
+
+
+@dataclass(frozen=True)
+class IdentNode(ExprNode):
+    name: str
+
+
+@dataclass(frozen=True)
+class UnaryNode(ExprNode):
+    op: str
+    operand: ExprNode
+
+
+@dataclass(frozen=True)
+class BinaryNode(ExprNode):
+    op: str
+    left: ExprNode
+    right: ExprNode
+
+
+@dataclass(frozen=True)
+class KwArgNode(ExprNode):
+    key: str
+    value: ExprNode
+
+
+@dataclass(frozen=True)
+class CallNode(ExprNode):
+    name: str
+    args: tuple[ExprNode, ...]
+
+
+class FastExprSyntaxError(ValueError):
+    def __init__(self, message: str, position: int) -> None:
+        super().__init__(message)
+        self.position = position
+
+
+class _FastExprParser:
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.tokens: list[tuple[str, str, int, int]] = []
+        for match in _TOKEN_RE.finditer(text):
+            kind = match.lastgroup or "BAD"
+            val = match.group(kind)
+            if kind == "BAD":
+                raise FastExprSyntaxError(
+                    f"Unexpected character '{val}' at offset {match.start()}",
+                    match.start(),
+                )
+            self.tokens.append((kind, val, match.start(kind), match.end(kind)))
+        self.pos = 0
+
+    def _peek(self) -> tuple[str, str, int, int] | None:
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+
+    def _consume(self) -> tuple[str, str, int, int]:
+        tok = self.tokens[self.pos]
+        self.pos += 1
+        return tok
+
+    def parse(self) -> ExprNode:
+        if not self.tokens:
+            raise FastExprSyntaxError("Empty expression", 0)
+        node = self._parse_logic()
+        if self._peek() is not None:
+            _, val, start, _ = self._peek()  # type: ignore[misc]
+            raise FastExprSyntaxError(f"Unexpected token '{val}' at offset {start}", start)
+        return node
+
+    def _parse_logic(self) -> ExprNode:
+        left = self._parse_cmp()
+        while (tok := self._peek()) is not None and tok[1] in {"&&", "||"}:
+            _, op, _, _ = self._consume()
+            right = self._parse_cmp()
+            left = BinaryNode(left.start, right.end, op, left, right)
+        return left
+
+    def _parse_cmp(self) -> ExprNode:
+        left = self._parse_add()
+        while (tok := self._peek()) is not None and tok[1] in {"==", "!=", "<", "<=", ">", ">="}:
+            _, op, _, _ = self._consume()
+            right = self._parse_add()
+            left = BinaryNode(left.start, right.end, op, left, right)
+        return left
+
+    def _parse_add(self) -> ExprNode:
+        left = self._parse_mul()
+        while (tok := self._peek()) is not None and tok[1] in {"+", "-"}:
+            _, op, _, _ = self._consume()
+            right = self._parse_mul()
+            left = BinaryNode(left.start, right.end, op, left, right)
+        return left
+
+    def _parse_mul(self) -> ExprNode:
+        left = self._parse_unary()
+        while (tok := self._peek()) is not None and tok[1] in {"*", "/"}:
+            _, op, _, _ = self._consume()
+            right = self._parse_unary()
+            left = BinaryNode(left.start, right.end, op, left, right)
+        return left
+
+    def _parse_unary(self) -> ExprNode:
+        tok = self._peek()
+        if tok is not None and tok[1] in {"-", "+", "!"}:
+            _, op, start, _ = self._consume()
+            operand = self._parse_unary()
+            return UnaryNode(start, operand.end, op, operand)
+        return self._parse_primary()
+
+    def _parse_primary(self) -> ExprNode:
+        tok = self._peek()
+        if tok is None:
+            raise FastExprSyntaxError("Unexpected end of expression", len(self.text))
+        kind, val, start, end = tok
+        if kind == "NUM":
+            self._consume()
+            return NumberNode(start, end, float(val), val)
+        if val == "(":
+            self._consume()
+            inner = self._parse_logic()
+            close_tok = self._peek()
+            if close_tok is None or close_tok[1] != ")":
+                raise FastExprSyntaxError("Missing closing parenthesis ')'", start)
+            _, _, _, c_end = self._consume()
+            return type(inner)(**{**inner.__dict__, "start": start, "end": c_end})
+        if kind == "ID":
+            self._consume()
+            nxt = self._peek()
+            if nxt is not None and nxt[1] == "(":
+                self._consume()
+                args: list[ExprNode] = []
+                if (after := self._peek()) is not None and after[1] != ")":
+                    while True:
+                        arg_tok = self._peek()
+                        if (
+                            arg_tok is not None
+                            and arg_tok[0] == "ID"
+                            and self.pos + 1 < len(self.tokens)
+                            and self.tokens[self.pos + 1][1] == "="
+                        ):
+                            _, kname, kstart, _ = self._consume()
+                            self._consume()  # '='
+                            val_node = self._parse_logic()
+                            args.append(KwArgNode(kstart, val_node.end, kname, val_node))
+                        else:
+                            args.append(self._parse_logic())
+                        comma = self._peek()
+                        if comma is not None and comma[1] == ",":
+                            self._consume()
+                            continue
+                        break
+                close_tok = self._peek()
+                if close_tok is None or close_tok[1] != ")":
+                    raise FastExprSyntaxError(f"Unclosed call '{val}('", start)
+                _, _, _, c_end = self._consume()
+                return CallNode(start, c_end, val, tuple(args))
+            return IdentNode(start, end, val)
+        raise FastExprSyntaxError(f"Unexpected token '{val}' at offset {start}", start)
+
+
+def parse_fastexpr(expression: str) -> ExprNode:
+    """Parse a FastExpr string into a typed AST with character offsets."""
+    return _FastExprParser(expression).parse()
+
+
+def _ast_node_count(node: ExprNode) -> int:
+    if isinstance(node, UnaryNode):
+        return 1 + _ast_node_count(node.operand)
+    if isinstance(node, BinaryNode):
+        return 1 + _ast_node_count(node.left) + _ast_node_count(node.right)
+    if isinstance(node, KwArgNode):
+        return 1 + _ast_node_count(node.value)
+    if isinstance(node, CallNode):
+        return 1 + sum(_ast_node_count(a) for a in node.args)
+    return 1
+
+
+def canonicalize_ast(node: ExprNode, *, sign_invariant: bool = False) -> str:
+    """Render an ExprNode into a deterministic canonical string."""
+    if isinstance(node, NumberNode):
+        return str(int(node.value)) if node.value.is_integer() else f"{node.value:.8g}"
+    if isinstance(node, IdentNode):
+        return node.name
+    if isinstance(node, KwArgNode):
+        return f"{node.key}={canonicalize_ast(node.value, sign_invariant=sign_invariant)}"
+    if isinstance(node, UnaryNode):
+        if sign_invariant and node.op == "-":
+            return canonicalize_ast(node.operand, sign_invariant=True)
+        return f"{node.op}({canonicalize_ast(node.operand, sign_invariant=sign_invariant)})"
+    if isinstance(node, BinaryNode):
+        l_s = canonicalize_ast(node.left, sign_invariant=sign_invariant)
+        r_s = canonicalize_ast(node.right, sign_invariant=sign_invariant)
+        if node.op in {"+", "*"}:
+            a, b = sorted((l_s, r_s))
+            return f"({a} {node.op} {b})"
+        return f"({l_s} {node.op} {r_s})"
+    if isinstance(node, CallNode):
+        if sign_invariant and node.name == "reverse" and len(node.args) == 1:
+            return canonicalize_ast(node.args[0], sign_invariant=True)
+        if (
+            sign_invariant
+            and node.name == "multiply"
+            and len(node.args) == 2
+            and any(
+                (isinstance(a, NumberNode) and a.value == -1.0)
+                or (
+                    isinstance(a, UnaryNode)
+                    and a.op == "-"
+                    and isinstance(a.operand, NumberNode)
+                    and a.operand.value == 1.0
+                )
+                for a in node.args
+            )
+        ):
+            other = (
+                node.args[1]
+                if isinstance(node.args[0], (NumberNode, UnaryNode))
+                else node.args[0]
+            )
+            return canonicalize_ast(other, sign_invariant=True)
+        rendered_args = [canonicalize_ast(a, sign_invariant=sign_invariant) for a in node.args]
+        if node.name in {"add", "multiply"} and not any(
+            isinstance(a, KwArgNode) for a in node.args
+        ):
+            rendered_args = sorted(rendered_args)
+        return f"{node.name}({', '.join(rendered_args)})"
+    return ""
+
+
+def canonicalize_expression(expression: str, *, sign_invariant: bool = False) -> str:
+    """Deterministically canonicalize a FastExpr expression (falls back to whitespace norm)."""
+    try:
+        ast = parse_fastexpr(expression)
+        return canonicalize_ast(ast, sign_invariant=sign_invariant)
+    except FastExprSyntaxError:
+        return re.sub(r"\s+", " ", expression.strip())
+
+
+def _is_guarded_denominator(node: ExprNode) -> bool:
+    if isinstance(node, NumberNode):
+        return abs(node.value) > 0.0
+    if isinstance(node, CallNode):
+        return node.name in {"max", "abs"} or node.name.startswith("ts_std")
+    return False
+
+
+def _infer_and_check_ast(
+    node: ExprNode,
+    *,
+    field_by_id: dict[str, Any],
+    issues: list[ValidationIssue],
+    non_group_fields_seen: set[str],
+) -> str:
+    """Recursively infer expression type and detect mathematical/domain/causality defects."""
+    if isinstance(node, NumberNode):
+        return "SCALAR"
+    if isinstance(node, IdentNode):
+        if node.name.lower() in _STANDARD_GROUPS:
+            return "GROUP"
+        if node.name.lower() in {"true", "false"}:
+            return "BOOL"
+        f_meta = field_by_id.get(node.name)
+        if f_meta is not None:
+            ftype = str(f_meta.data_type).upper()
+            if ftype != "GROUP":
+                non_group_fields_seen.add(node.name)
+            return ftype
+        return "UNKNOWN"
+    if isinstance(node, KwArgNode):
+        return _infer_and_check_ast(
+            node.value,
+            field_by_id=field_by_id,
+            issues=issues,
+            non_group_fields_seen=non_group_fields_seen,
+        )
+    if isinstance(node, UnaryNode):
+        return _infer_and_check_ast(
+            node.operand,
+            field_by_id=field_by_id,
+            issues=issues,
+            non_group_fields_seen=non_group_fields_seen,
+        )
+    if isinstance(node, BinaryNode):
+        lt = _infer_and_check_ast(
+            node.left,
+            field_by_id=field_by_id,
+            issues=issues,
+            non_group_fields_seen=non_group_fields_seen,
+        )
+        rt = _infer_and_check_ast(
+            node.right,
+            field_by_id=field_by_id,
+            issues=issues,
+            non_group_fields_seen=non_group_fields_seen,
+        )
+        lc = canonicalize_ast(node.left)
+        rc = canonicalize_ast(node.right)
+        if node.op in {"-", "/"} and lc == rc:
+            issues.append(
+                ValidationIssue(
+                    "DEGENERATE_EXPRESSION",
+                    f"Degenerate self-{node.op} expression '{lc} {node.op} {rc}' cancels out.",
+                    location=(node.start, node.end),
+                )
+            )
+        if node.op == "/" and not _is_guarded_denominator(node.right):
+            issues.append(
+                ValidationIssue(
+                    "UNGUARDED_DENOMINATOR",
+                    "Division must guard its denominator with max() or abs().",
+                    location=(node.right.start, node.right.end),
+                )
+            )
+        if lt == "VECTOR" or rt == "VECTOR":
+            issues.append(
+                ValidationIssue(
+                    "VECTOR_NEEDS_REDUCER",
+                    "VECTOR operand used directly in binary operation without vec_* reducer.",
+                    location=(node.start, node.end),
+                    expected_type="MATRIX",
+                    observed_type="VECTOR",
+                )
+            )
+        return "MATRIX" if ("MATRIX" in (lt, rt)) else "SCALAR"
+    if isinstance(node, CallNode):
+        pos_args = [a for a in node.args if not isinstance(a, KwArgNode)]
+        arg_types = [
+            _infer_and_check_ast(
+                a,
+                field_by_id=field_by_id,
+                issues=issues,
+                non_group_fields_seen=non_group_fields_seen,
+            )
+            for a in node.args
+        ]
+        if node.name == "divide" and len(pos_args) >= 2:
+            lc = canonicalize_ast(pos_args[0])
+            rc = canonicalize_ast(pos_args[1])
+            if lc == rc:
+                issues.append(
+                    ValidationIssue(
+                        "DEGENERATE_EXPRESSION",
+                        f"Degenerate divide({lc}, {rc}) always evaluates to 1 or NaN.",
+                        location=(node.start, node.end),
+                    )
+                )
+            if not _is_guarded_denominator(pos_args[1]):
+                issues.append(
+                    ValidationIssue(
+                        "UNGUARDED_DENOMINATOR",
+                        "divide() denominator must be guarded with max() or abs().",
+                        location=(pos_args[1].start, pos_args[1].end),
+                    )
+                )
+        if node.name == "subtract" and len(pos_args) >= 2:
+            if canonicalize_ast(pos_args[0]) == canonicalize_ast(pos_args[1]):
+                issues.append(
+                    ValidationIssue(
+                        "DEGENERATE_EXPRESSION",
+                        "Degenerate subtract(X, X) always evaluates to 0.",
+                        location=(node.start, node.end),
+                    )
+                )
+        if node.name in {"log", "ln", "sqrt"} and len(pos_args) >= 1:
+            a0 = pos_args[0]
+            neg_lit = isinstance(a0, UnaryNode) and a0.op == "-"
+            zero_or_neg = isinstance(a0, NumberNode) and (
+                a0.value <= 0.0 if node.name in {"log", "ln"} else a0.value < 0.0
+            )
+            if neg_lit or zero_or_neg:
+                issues.append(
+                    ValidationIssue(
+                        "INVALID_MATH_DOMAIN",
+                        f"'{node.name}()' received non-positive/negative literal argument.",
+                        location=(a0.start, a0.end),
+                        expected_type="POSITIVE_REAL",
+                        observed_type="NON_POSITIVE_LITERAL",
+                    )
+                )
+        if (
+            node.name in {"rank", "zscore"}
+            and len(pos_args) == 1
+            and isinstance(pos_args[0], CallNode)
+        ):
+            inner = pos_args[0]
+            if inner.name == node.name:
+                issues.append(
+                    ValidationIssue(
+                        "REDUNDANT_TRANSFORM",
+                        f"Redundant nested {node.name}({inner.name}(...)).",
+                        severity="WARN",
+                        location=(node.start, node.end),
+                    )
+                )
+        if node.name.startswith("ts_") and len(pos_args) >= 2:
+            w_arg = pos_args[-1]
+            if isinstance(w_arg, UnaryNode) and w_arg.op == "-":
+                issues.append(
+                    ValidationIssue(
+                        "TEMPORAL_CAUSALITY_VIOLATION",
+                        f"Negative time-series window in '{node.name}()' implies look-ahead.",
+                        location=(w_arg.start, w_arg.end),
+                        expected_type="POSITIVE_INT",
+                        observed_type="NEGATIVE_INT",
+                    )
+                )
+        if node.name.startswith("vec_"):
+            return "MATRIX"
+        if node.name in {"bucket", "densify", "group_cartesian_product"}:
+            return "GROUP"
+        return "MATRIX" if "MATRIX" in arg_types else "SCALAR"
+    return "UNKNOWN"
 
 
 def validate_idea(
@@ -399,20 +841,44 @@ def validate_idea(
                 "WINDOW_NOT_STANDARD", "Time-series windows must be multiples of 5 or 21."
             )
         )
-    if re.search(r"/\s*(?!max\s*\(|abs\s*\()", expression):
+    ast_node_count = 0
+    canonical_expr = ""
+    try:
+        ast_root = parse_fastexpr(expression)
+        ast_node_count = _ast_node_count(ast_root)
+        canonical_expr = canonicalize_ast(ast_root)
+        non_group_seen: set[str] = set()
+        _infer_and_check_ast(
+            ast_root,
+            field_by_id=field_by_id,
+            issues=issues,
+            non_group_fields_seen=non_group_seen,
+        )
+        if not non_group_seen and allowed_field_ids:
+            issues.append(
+                ValidationIssue(
+                    "CONSTANT_EXPRESSION",
+                    "Expression contains no non-group data fields and is constant/degenerate.",
+                )
+            )
+    except FastExprSyntaxError as exc:
         issues.append(
             ValidationIssue(
-                "UNGUARDED_DENOMINATOR", "Division must guard its denominator with max() or abs()."
+                "SYNTAX_ERROR",
+                str(exc),
+                location=(exc.position, exc.position + 1),
             )
         )
 
     return ValidationResult(
-        passed=not issues,
+        passed=not any(i.severity == "FAIL" for i in issues),
         issues=issues,
         operator_count=operators_count,
         field_count=len(listed_fields),
         nesting_depth=nesting,
         window_lengths=windows,
+        ast_node_count=ast_node_count,
+        canonical_expression=canonical_expr,
     )
 
 
